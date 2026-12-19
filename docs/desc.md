@@ -36,6 +36,7 @@ JD coarse level. `agnimhd solve eq.h5 --res n_rho,n_theta,n_zeta` calls it.
 | `n_mode_axisym` | 1 | toroidal mode number of the vacuum response of a tokamak |
 | `stellsym` | `eq.sym` | evaluate one node of each mirror pair, see below |
 | `phi_n_theta` … `phi_chunk_size` | | accuracy and cost of the vacuum response ([Free boundary](free_boundary.md#options-for-the-vacuum-response)) |
+| `direct_current` | `False` | also evaluate `J^rho` and `J^theta_PEST` for `AssemblyConfig(formulation="direct_bfkk")` (propagated to `coarse`) |
 
 On a stellarator-symmetric equilibrium `from_desc` maps and evaluates only one
 node of each mirror pair (θ, ζ) → (−θ, −ζ) and fills in the rest with
@@ -184,6 +185,7 @@ At the nodes DESC computes these keys, and each becomes a field of
 | `iota`, `psi_r`, `psi_rr`, `p`, `p_r` | same |
 | `J x grad(rho)`, `(B*grad) grad(rho)` | `J_cross_grad_rho`, `B_dot_grad_grad_rho` |
 | `ni` (`density=True` only) | `density = ni / max(ni)` |
+| `J^rho`, `J^theta_PEST` (`direct_current=True` only) | `J_sup_rho`, `J_sup_theta` |
 
 and one scalar, `a`, DESC's minor radius by the cross-section area definition,
 to which γ² is sensitive. With a free boundary, DESC's boundary integrals
@@ -266,3 +268,8 @@ dγ²/dc = ∂γ²/∂c − (∂γ²/∂x) (∂F/∂x)⁻¹ (∂F/∂c)
 ```
 
 from the two factors ∂γ² above and the force-balance Jacobian.
+
+To diagnose sensitivity to nonzero force-balance residuals on an equilibrium,
+compare the default `"rearranged"` formulation against
+`AssemblyConfig(formulation="direct_bfkk")` with `from_desc(..., direct_current=True)`
+([Energy formulation](options.md#energy-formulation)).
