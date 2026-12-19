@@ -8,6 +8,7 @@ DESC is imported inside the function only.
 
 import numpy as np
 
+from ..backend import errorif
 from ..equilibrium import EquilibriumData
 from ._stellsym import PARITY, half_and_mirror, mirror_field, mirror_rtz, use_stellsym
 
@@ -91,6 +92,14 @@ def from_desc(
     phi_q=None,
     phi_chunk_size=None,
     n_mode_axisym=1,
+    wall=None,
+    wall_n_theta=None,
+    wall_n_zeta=None,
+    wall_n_theta_src=None,
+    wall_n_zeta_src=None,
+    wall_st=None,
+    wall_sz=None,
+    wall_q=None,
     _phi_cache=None,
 ):
     """Evaluate a DESC equilibrium on the PEST nodes of ``basis``.
@@ -146,6 +155,16 @@ def from_desc(
         vacuum response is for; must equal the solve's
         ``AssemblyConfig.n_mode_axisym`` (default 1, as there). Ignored in 3D,
         where the family sets it.
+    wall : FourierWall, optional
+        Enclosing conducting wall surface for a two-surface free-boundary vacuum
+        response (``dPhi/dn = 0`` on the wall). Propagated to ``coarse``.
+        Default None (wall at infinity).
+    wall_n_theta, wall_n_zeta : int, optional
+        Wall evaluation grid resolution; defaults to the plasma boundary shell.
+    wall_n_theta_src, wall_n_zeta_src : int, optional
+        Wall source quadrature resolution; defaults to twice the wall eval grid.
+    wall_st, wall_sz, wall_q : int, optional
+        Wall BIEST interpolator support; all three or none (heuristic).
 
     Returns
     -------
@@ -199,6 +218,11 @@ def from_desc(
         fields["density"] = ni
     if free_boundary is None:
         free_boundary = basis.free_boundary
+    errorif(
+        wall is not None and not free_boundary,
+        ValueError,
+        "wall requires free_boundary=True (use Basis(..., free_boundary=True)).",
+    )
     phi_opts = dict(
         free_boundary=free_boundary,
         phi_n_theta=phi_n_theta,
@@ -207,6 +231,14 @@ def from_desc(
         phi_sz=phi_sz,
         phi_q=phi_q,
         phi_chunk_size=phi_chunk_size,
+        wall=wall,
+        wall_n_theta=wall_n_theta,
+        wall_n_zeta=wall_n_zeta,
+        wall_n_theta_src=wall_n_theta_src,
+        wall_n_zeta_src=wall_n_zeta_src,
+        wall_st=wall_st,
+        wall_sz=wall_sz,
+        wall_q=wall_q,
     )
     if free_boundary:
         from .desc_vacuum import check_boundary_node, phi_matrix, phi_scaffold
@@ -226,6 +258,14 @@ def from_desc(
             chunk_size=phi_chunk_size,
             stellsym=stellsym,
             cache=_phi_cache,
+            wall=wall,
+            wall_n_theta=wall_n_theta,
+            wall_n_zeta=wall_n_zeta,
+            wall_n_theta_src=wall_n_theta_src,
+            wall_n_zeta_src=wall_n_zeta_src,
+            wall_st=wall_st,
+            wall_sz=wall_sz,
+            wall_q=wall_q,
         )
         n_surf = n_theta * n_zeta
         phi_family = int(n_mode_axisym) if n_zeta == 1 else int(family)

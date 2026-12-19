@@ -136,13 +136,33 @@ accuracy and cost. Their defaults suit most cases.
 | `phi_st`, `phi_sz`, `phi_q` | chosen by DESC's heuristic, which prints its choice | support of the local singular grid and order of its polar quadrature. Set all three or none |
 | `phi_chunk_size` | the most that fit in 4 GiB | boundary nodes evaluated at once. Lower it if the evaluation runs out of memory, and `0` evaluates all at once |
 | `free_boundary` | `basis.free_boundary` | `False` keeps the wall on a free-boundary basis |
+| `wall` | `None` | enclosing `agnimhd.FourierWall` conducting wall (`dPhi/dn = 0` on the wall). Requires `free_boundary=True` |
+| `wall_n_theta`, `wall_n_zeta` | same as the plasma boundary shell | evaluation nodes on the conducting wall |
+| `wall_n_theta_src`, `wall_n_zeta_src` | twice the wall evaluation grid | source quadrature nodes on the conducting wall |
+| `wall_st`, `wall_sz`, `wall_q` | chosen by DESC's heuristic | BIEST support and polar order for the wall self-block. Set all three or none |
+
+## Conducting wall
+
+To place an ideal conducting wall at a finite distance outside the plasma, build
+an `agnimhd.FourierWall` (either `FourierWall.circular_torus(R0, a_wall)` or a
+general toroidal Fourier surface) and pass it to `from_desc`,
+`DescSource.evaluate`, or `AgniStability`:
+
+```python
+wall = agnimhd.FourierWall.circular_torus(R0=1.0, a_wall=0.35)
+eq_data, diffmat = agnimhd.from_desc("stellarator.h5", basis, wall=wall)
+gamma2, v, residual = agnimhd.eigenpair(eq_data, diffmat)
+```
+
+The wall must be smooth, non-self-intersecting, strictly enclose the plasma
+boundary, and share a period divisor with `NFP`. For `AgniStability`, the wall
+geometry is held fixed while derivatives propagate through the coupled
+two-surface vacuum response with respect to the plasma equilibrium parameters.
 
 ## Limitations
 
 - The vacuum response comes from DESC. Without DESC a free-boundary solve
   needs a saved file or a response computed by another code.
-- The vacuum extends to infinity. A conducting wall at a finite distance from
-  the plasma is not implemented.
 - There is no surface term, so the plasma is assumed to carry no surface
   current at its boundary.
 - The free boundary has been tested with isotropic pressure only.

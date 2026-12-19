@@ -151,6 +151,14 @@ class AgniStability(_Objective):
         bounds=None,
         weight=1.0,
         name="agni finite-n",
+        wall=None,
+        wall_n_theta=None,
+        wall_n_zeta=None,
+        wall_n_theta_src=None,
+        wall_n_zeta_src=None,
+        wall_st=None,
+        wall_sz=None,
+        wall_q=None,
     ):
         """Store the choices; nodes and DESC transforms are made in :meth:`build`.
 
@@ -200,6 +208,11 @@ class AgniStability(_Objective):
             As for :func:`~agnimhd.adapters.desc.from_desc`.
         target, bounds, weight, name
             As for every DESC objective; the default target is 0.
+        wall, wall_n_theta, wall_n_zeta, wall_n_theta_src, wall_n_zeta_src
+        wall_st, wall_sz, wall_q
+            Optional enclosing :class:`~agnimhd.FourierWall` and its quadrature
+            settings, forwarded to :func:`~agnimhd.adapters.desc_vacuum.phi_scaffold`
+            on both fine and coarse levels.
         """
         if target is None and bounds is None:
             target = 0.0
@@ -236,6 +249,11 @@ class AgniStability(_Objective):
         self._free_boundary = bool(
             basis.free_boundary if free_boundary is None else free_boundary
         )
+        errorif(
+            wall is not None and not self._free_boundary,
+            ValueError,
+            "wall requires free_boundary=True (use Basis(..., free_boundary=True)).",
+        )
         stellsym = use_stellsym(eq, stellsym)
         self._phi_opts = dict(
             n_theta_src=phi_n_theta,
@@ -245,6 +263,14 @@ class AgniStability(_Objective):
             q=phi_q,
             chunk_size=phi_chunk_size,
             stellsym=stellsym,
+            wall=wall,
+            wall_n_theta=wall_n_theta,
+            wall_n_zeta=wall_n_zeta,
+            wall_n_theta_src=wall_n_theta_src,
+            wall_n_zeta_src=wall_n_zeta_src,
+            wall_st=wall_st,
+            wall_sz=wall_sz,
+            wall_q=wall_q,
         )
         self._phi_scaffold = self._coarse_phi_scaffold = None
         self._coarse_basis = None
