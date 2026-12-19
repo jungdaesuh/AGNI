@@ -535,6 +535,70 @@ class EquilibriumData:
         num = jnp.sum(self.J_cross_grad_rho * self.B_dot_grad_grad_rho, axis=-1)
         return 2.0 * num / self.g_sup_rr**2
 
+    def current_consistency(self):
+        """Relative L2 difference between force-balance and supplied ``|J|^2``.
+
+        Reconstructs ``J^theta = iota * J^zeta + p_r / psi_r`` assuming
+        ``J^rho = 0`` and compares
+        ``g_vv (J^theta)^2 + 2 g_vp J^theta J^zeta + g_pp (J^zeta)^2``
+        against ``abs_J**2``. Applies to isotropic pressure only.
+
+        Returns
+        -------
+        float
+            ``||J_recon^2 - abs_J^2||_2 / ||abs_J^2||_2``. Returns ``0.0`` if
+            both ``abs_J`` and ``J_recon`` are identically zero, and ``inf`` if
+            ``abs_J`` is zero while ``J_recon`` is nonzero.
+
+        Raises
+        ------
+        ValueError
+            If the equilibrium is anisotropic, any participating field is
+            non-finite, or ``psi_r`` contains zeros.
+        """
+        errorif(
+            self.anisotropic,
+            ValueError,
+            "current_consistency() applies to isotropic pressure only.",
+        )
+        names = (
+            "iota",
+            "J_sup_zeta",
+            "p_r",
+            "psi_r",
+            "g_vv",
+            "g_vp",
+            "g_pp",
+            "abs_J",
+        )
+        vals = {}
+        for name in names:
+            arr = np.asarray(getattr(self, name), dtype=np.float64)
+            errorif(
+                not np.all(np.isfinite(arr)),
+                ValueError,
+                f"{name} contains non-finite values.",
+            )
+            vals[name] = arr
+        errorif(
+            bool(np.any(vals["psi_r"] == 0.0)),
+            ValueError,
+            "psi_r contains zeros; cannot reconstruct J^theta.",
+        )
+        j_zeta = vals["J_sup_zeta"]
+        j_theta = vals["iota"] * j_zeta + vals["p_r"] / vals["psi_r"]
+        j2_recon = (
+            vals["g_vv"] * j_theta**2
+            + 2.0 * vals["g_vp"] * j_theta * j_zeta
+            + vals["g_pp"] * j_zeta**2
+        )
+        j2_abs = vals["abs_J"] ** 2
+        num = float(np.linalg.norm(j2_recon - j2_abs))
+        denom = float(np.linalg.norm(j2_abs))
+        if denom == 0.0:
+            return 0.0 if num == 0.0 else float("inf")
+        return float(num / denom)
+
     # -- validation --------------------------------------------------------
 
     def validate(self):

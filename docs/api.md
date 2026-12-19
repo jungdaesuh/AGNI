@@ -10,6 +10,11 @@ from agnimhd import (
 
 Docstrings in the source are the full reference.
 
+`EquilibriumData.current_consistency()` checks isotropic force-balance current
+consistency: it returns the relative L2 difference between `abs_J**2` and the
+`|J|^2` reconstructed from `J^theta = iota * J^zeta + p_r / psi_r` and
+`J^rho = 0`.
+
 ## Solve mode
 
 `solve(src, basis, solver="dense", family=0, assembly=None, density=False, coarse=None, **knobs)`
