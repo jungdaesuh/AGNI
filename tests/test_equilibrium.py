@@ -388,36 +388,12 @@ def test_replace_is_a_copy(eq_data):
 # -- current_consistency ---------------------------------------------------
 
 
-def test_current_consistency_on_shipped_fixtures_and_perturbation(eq_data, dshape):
-    """Shipped equilibria have small ``|J|^2`` discrepancy; +1% ``abs_J`` gives ~2%."""
-    err_qh = eq_data.current_consistency()
-    assert isinstance(err_qh, float)
-    assert err_qh < 1e-3
-    assert dshape.current_consistency() < 1e-3
-
-    # Exact balance + exact +1% scaling: |1 - 1.01^2| / 1.01^2 = 201 / 10201
-    j_z = np.asarray(eq_data.J_sup_zeta)
-    j_t = np.asarray(eq_data.iota) * j_z + np.asarray(eq_data.p_r) / np.asarray(
-        eq_data.psi_r
-    )
-    j2 = (
-        np.asarray(eq_data.g_vv) * j_t**2
-        + 2.0 * np.asarray(eq_data.g_vp) * j_t * j_z
-        + np.asarray(eq_data.g_pp) * j_z**2
-    )
-    exact = eq_data.replace(abs_J=np.sqrt(np.maximum(j2, 0.0)))
-    assert exact.current_consistency() == pytest.approx(0.0, abs=1e-13)
-
-    scaled = exact.replace(abs_J=1.01 * exact.abs_J)
-    assert scaled.current_consistency() == pytest.approx(float(201 / 10201), rel=1e-12)
-
-
-def test_current_consistency_nonuniform_l2_discrepancy():
-    """A discrepancy at just one node distinguishes the relative L2 and L1 norms."""
+def _current_example():
+    """Three-node example whose reconstructed ``|J|^2`` is (52, 36, 4)."""
     ones = np.ones(3)
     fields = {key: ones for key in REQUIRED_ARRAYS}
-    # e_theta = (2, 0), e_zeta = (-1, 3). With iota = p_r / psi_r = 1,
-    # J^theta = (3, -1, 1), giving Cartesian currents (4, 6), (0, -6), (2, 0).
+    # e_theta = (2, 0), e_zeta = (-1, 3) and iota = p_r / psi_r = 1 give
+    # J^theta = (3, -1, 1) and Cartesian currents (4, 6), (0, -6), (2, 0).
     fields.update(
         g_vv=4 * ones,
         g_vp=-2 * ones,
@@ -431,56 +407,79 @@ def test_current_consistency_nonuniform_l2_discrepancy():
         abs_J=[7, 6, 2],
         finite_n_instability_drive=np.zeros(3),
     )
-    eq = EquilibriumData(n_rho=3, n_theta=1, n_zeta=1, a=2, **fields)
+    return EquilibriumData(n_rho=3, n_theta=1, n_zeta=1, a=2, **fields)
 
+
+def test_current_consistency_on_shipped_fixtures(eq_data, dshape):
+    """Shipped equilibria have small ``|J|^2`` discrepancy."""
+    err_qh = eq_data.current_consistency()
+    assert isinstance(err_qh, float)
+    assert err_qh < 1e-3
+    assert dshape.current_consistency() < 1e-3
+
+
+def test_current_consistency_exact_and_scaled():
+    """Exact consistency gives 0; +1% ``abs_J`` gives ``201 / 10201``."""
+    exact = _current_example().replace(abs_J=np.sqrt([52, 36, 4]))
+    assert exact.current_consistency() == pytest.approx(0.0, abs=1e-13)
+    scaled = exact.replace(abs_J=1.01 * exact.abs_J)
+    assert scaled.current_consistency() == pytest.approx(201 / 10201, rel=1e-12)
+
+
+def test_current_consistency_uses_relative_l2_norm():
+    """A discrepancy at one node distinguishes relative L2 and L1 norms."""
     # Reconstructed squares (52, 36, 4) differ from (49, 36, 4) by (3, 0, 0).
     expected = 3 / np.sqrt(49**2 + 36**2 + 4**2)
-    assert eq.current_consistency() == pytest.approx(expected, rel=1e-14)
-
-
-def test_current_consistency_edge_cases():
-    """Vacuum, inconsistent zero ``abs_J``, ``iota=0``, and invalid inputs."""
-    eq = _tiny()
-    n = eq.n_nodes
-    zeros = np.zeros(n)
-
-    # Consistent vacuum (0/0 -> 0.0)
-    vac = eq.replace(J_sup_zeta=zeros, p_r=zeros, abs_J=zeros)
-    assert vac.current_consistency() == 0.0
-
-    # Zero abs_J with nonzero force-balance current -> +inf
-    inconsistent = eq.replace(abs_J=zeros)
-    assert np.isinf(inconsistent.current_consistency())
-
-    # Isotropic iota == 0 (no 1/iota division): J^theta = p_r/psi_r = 1 -> |J| = 1
-    mirror_iso = eq.replace(iota=zeros, J_sup_zeta=zeros, abs_J=np.ones(n))
-    assert mirror_iso.current_consistency() == pytest.approx(0.0, abs=1e-14)
-
-    # Zero psi_r raises ValueError
-    bad_psi = np.ones(n)
-    bad_psi[0] = 0.0
-    with pytest.raises(ValueError, match="psi_r"):
-        eq.replace(psi_r=bad_psi).current_consistency()
-
-    # Non-finite field raises ValueError
-    bad_j = np.ones(n)
-    bad_j[0] = np.nan
-    with pytest.raises(ValueError, match="abs_J"):
-        eq.replace(abs_J=bad_j).current_consistency()
-
-    # Anisotropic equilibrium raises ValueError
-    aniso = eq.replace(
-        p_perp=np.ones(n),
-        p_par=np.ones(n),
-        grad_p_perp=np.zeros((n, 3)),
-        grad_p_par=np.zeros((n, 3)),
-        grad_lnB=np.zeros((n, 3)),
-        T_b=np.zeros((n, 3, 3)),
-        J_sup_rho=zeros,
-        J_sup_theta=zeros,
+    assert _current_example().current_consistency() == pytest.approx(
+        expected, rel=1e-14
     )
-    with pytest.raises(ValueError, match="isotropic"):
-        aniso.current_consistency()
+
+
+def test_current_consistency_consistent_vacuum_is_zero():
+    """Zero reconstructed and supplied ``|J|^2`` returns ``0.0``."""
+    zeros = np.zeros(3)
+    vacuum = _current_example().replace(J_sup_zeta=zeros, p_r=zeros, abs_J=zeros)
+    assert vacuum.current_consistency() == 0.0
+
+
+def test_current_consistency_zero_abs_J_with_current_is_infinite():
+    """Zero supplied ``abs_J`` with nonzero reconstructed current gives inf."""
+    assert np.isinf(_current_example().replace(abs_J=np.zeros(3)).current_consistency())
+
+
+def test_current_consistency_iota_zero():
+    """``iota = 0`` (no 1/iota division) uses ``J^theta = p_r / psi_r``."""
+    eq = _current_example().replace(
+        iota=np.zeros(3), J_sup_zeta=np.zeros(3), abs_J=2 * np.ones(3)
+    )
+    assert eq.current_consistency() == pytest.approx(0.0, abs=1e-14)
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"psi_r": [0.0, 1.0, 1.0]}, "psi_r"),
+        ({"abs_J": [np.nan, 1.0, 1.0]}, "abs_J"),
+        (
+            {
+                "p_perp": np.ones(3),
+                "p_par": np.ones(3),
+                "grad_p_perp": np.zeros((3, 3)),
+                "grad_p_par": np.zeros((3, 3)),
+                "grad_lnB": np.zeros((3, 3)),
+                "T_b": np.zeros((3, 3, 3)),
+                "J_sup_rho": np.zeros(3),
+                "J_sup_theta": np.zeros(3),
+            },
+            "isotropic",
+        ),
+    ],
+)
+def test_current_consistency_rejects_invalid_data(changes, match):
+    """Anisotropic, non-finite, or zero-``psi_r`` data raise ``ValueError``."""
+    eq = _current_example().replace(**changes)
+    with pytest.raises(ValueError, match=match):
+        eq.current_consistency()
 
 
 # -- pytree ----------------------------------------------------------------

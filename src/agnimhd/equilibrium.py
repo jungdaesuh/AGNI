@@ -536,25 +536,22 @@ class EquilibriumData:
         return 2.0 * num / self.g_sup_rr**2
 
     def current_consistency(self):
-        """Relative L2 difference between force-balance and supplied ``|J|^2``.
+        """Relative L2 mismatch between force balance and supplied ``|J|^2``.
 
-        Reconstructs ``J^theta = iota * J^zeta + p_r / psi_r`` assuming
-        ``J^rho = 0`` and compares
-        ``g_vv (J^theta)^2 + 2 g_vp J^theta J^zeta + g_pp (J^zeta)^2``
-        against ``abs_J**2``. Applies to isotropic pressure only.
+        With ``J^rho = 0``, reconstructs ``J^theta = iota * J^zeta + p_r / psi_r``
+        and compares ``g_vv J^theta^2 + 2 g_vp J^theta J^zeta + g_pp J^zeta^2``
+        with ``abs_J**2``; isotropic pressure only.
 
         Returns
         -------
         float
-            ``||J_recon^2 - abs_J^2||_2 / ||abs_J^2||_2``. Returns ``0.0`` if
-            both ``abs_J`` and ``J_recon`` are identically zero, and ``inf`` if
-            ``abs_J`` is zero while ``J_recon`` is nonzero.
+            ``||J_recon^2 - abs_J^2||_2 / ||abs_J^2||_2``; ``0.0`` if both
+            are zero, ``inf`` if only ``abs_J`` is zero.
 
         Raises
         ------
         ValueError
-            If the equilibrium is anisotropic, any participating field is
-            non-finite, or ``psi_r`` contains zeros.
+            If anisotropic, a field is non-finite, or ``psi_r`` has zeros.
         """
         errorif(
             self.anisotropic,
