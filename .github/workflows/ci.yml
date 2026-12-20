@@ -260,6 +260,9 @@ jobs:
         # unnoticed.
         run: coverage report --fail-under=90
       - uses: codecov/codecov-action@v5
+        # This fork has no Codecov upload credentials.
+        # Every fork still combines the eight reports and enforces the same gate.
+        if: github.repository != 'jungdaesuh/AGNI'
         # v5 IS THE FIX, and a token is NOT needed. v4 failed on this repo and
         # did so silently. Measured on run 32348021152 (2026-08-20), v4:
         #

@@ -942,3 +942,17 @@ def test_stellsym_needs_a_symmetric_equilibrium():
     with pytest.raises(ValueError, match="stellarator-symmetric"):
         from_desc(eq, basis, stellsym=True)
     assert from_desc(eq, basis)[0].resolution == (4, 7, 5)
+
+
+def test_current_consistency_from_desc():
+    """Force-balance ``|J|^2`` diagnostic is small on QH and detects +1% ``abs_J``."""
+    pytest.importorskip("desc")
+    basis = Basis(8, 8, 3)
+    eq, _ = from_desc(str(DESC_FILE), basis)
+    err = eq.current_consistency()
+    assert isinstance(err, float)
+    assert err < 1e-3
+
+    bumped = eq.replace(abs_J=1.01 * eq.abs_J)
+    expected = float(1.0 - 1.0 / 1.01**2)
+    assert bumped.current_consistency() == pytest.approx(expected, rel=0.05)
