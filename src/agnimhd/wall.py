@@ -33,42 +33,53 @@ def _mode_indices(values, name):
     return tuple(modes)
 
 
+def _periodic_dips(values):
+    """Find 1-D minima strictly below at least one of their periodic neighbors."""
+    left, right = np.roll(values, 1), np.roll(values, -1)
+    return np.flatnonzero(
+        (values <= left) & (values <= right) & ((values < left) | (values < right))
+    )
+
+
+def _bounded_minimum(f, center, step):
+    """Refine a sampled minimum within one grid step in either direction."""
+    bounds = (center - step, center + step)
+    result = minimize_scalar(
+        f, bounds=bounds, method="bounded", options={"xatol": 1e-12}
+    )
+    return float(result.fun)
+
+
+def _normal_components(R, R_t, Z_t, R_p, Z_p):
+    """Cross (R_t, 0, Z_t) with (R_p, R, Z_p) in the right-handed RPZ frame."""
+    return -R * Z_t, Z_t * R_p - R_t * Z_p, R * R_t
+
+
 def _local_minima_candidates(arr):
-    """Flat indices of all distinct periodic local minima (2-D basins plus 1-D
-    toroidal-envelope dips), collapsing flat plateaus/ridges, sorted by value."""
+    """Return flat indices of periodic 2-D minima and toroidal envelope dips."""
     n_t, n_p = arr.shape
-    scale = max(float(np.max(np.abs(arr))), 1.0)
-    if float(np.ptp(arr)) <= 1e-13 * scale:
+    tol = 1e-13 * max(float(np.max(np.abs(arr))), 1.0)
+    if float(np.ptp(arr)) <= tol:
         return np.array([int(np.argmin(arr))], dtype=int)
 
-    le_all = np.ones((n_t, n_p), dtype=bool)
-    lt_any = np.zeros((n_t, n_p), dtype=bool)
+    le_all = np.ones(arr.shape, dtype=bool)
+    lt_any = np.zeros(arr.shape, dtype=bool)
     for di in (-1, 0, 1):
-        if n_t == 1 and di != 0:
-            continue
         for dj in (-1, 0, 1):
-            if (di == 0 and dj == 0) or (n_p == 1 and dj != 0):
-                continue
-            nb = np.roll(np.roll(arr, di, axis=0), dj, axis=1)
-            le_all &= arr <= nb
-            lt_any |= arr < nb
+            if di or dj:
+                neighbor = np.roll(arr, (di, dj), axis=(0, 1))
+                le_all &= arr <= neighbor
+                lt_any |= arr < neighbor
     mask = le_all & lt_any
-    # Collapse constant-in-theta or constant-in-phi flat ridges to one representative
+    # Keep one representative per flat ridge.
     if n_t > 1:
-        const_t = np.ptp(arr, axis=0) <= 1e-13 * scale
-        if np.any(const_t):
-            mask[1:, const_t] = False
+        mask[1:, np.ptp(arr, axis=0) <= tol] = False
     if n_p > 1:
-        const_p = np.ptp(arr, axis=1) <= 1e-13 * scale
-        if np.any(const_p):
-            mask[const_p, 1:] = False
-        env = np.min(arr, axis=0)
-        if float(np.ptp(env)) > 1e-13 * scale:
-            env_i = np.argmin(arr, axis=0)
-            env_le = (env <= np.roll(env, 1)) & (env <= np.roll(env, -1))
-            env_lt = (env < np.roll(env, 1)) | (env < np.roll(env, -1))
-            env_dips = np.flatnonzero(env_le & env_lt)
-            mask[env_i[env_dips], env_dips] = True
+        mask[np.ptp(arr, axis=1) <= tol, 1:] = False
+        envelope = np.min(arr, axis=0)
+        if float(np.ptp(envelope)) > tol:
+            dips = _periodic_dips(envelope)
+            mask[np.argmin(arr, axis=0)[dips], dips] = True
     flat = np.flatnonzero(mask.ravel())
     if flat.size == 0:
         return np.array([int(np.argmin(arr))], dtype=int)
@@ -119,33 +130,22 @@ class FourierWall:
         R_sin = None if self.R_sin is None else tuple(float(v) for v in self.R_sin)
         Z_cos = None if self.Z_cos is None else tuple(float(v) for v in self.Z_cos)
 
-        errorif(len(m) == 0, ValueError, "FourierWall requires at least one mode.")
         k = len(m)
-        errorif(
-            len(n) != k or len(R_cos) != k or len(Z_sin) != k,
-            ValueError,
-            f"m, n, R_cos, Z_sin must have the same length; got {len(m)}, {len(n)}, "
-            f"{len(R_cos)}, {len(Z_sin)}.",
-        )
-        if R_sin is not None:
-            errorif(
-                len(R_sin) != k,
-                ValueError,
-                f"R_sin length {len(R_sin)} does not match mode count {k}.",
+        if not k:
+            raise ValueError("FourierWall requires at least one mode.")
+        if not (len(n) == len(R_cos) == len(Z_sin) == k):
+            raise ValueError(
+                f"m, n, R_cos, Z_sin must have the same length; got {k}, {len(n)}, "
+                f"{len(R_cos)}, {len(Z_sin)}."
             )
-        if Z_cos is not None:
-            errorif(
-                len(Z_cos) != k,
-                ValueError,
-                f"Z_cos length {len(Z_cos)} does not match mode count {k}.",
-            )
-
-        arrays = [R_cos, Z_sin] + [a for a in (R_sin, Z_cos) if a is not None]
-        errorif(
-            any(not np.all(np.isfinite(a)) for a in arrays),
-            ValueError,
-            "FourierWall coefficients must all be finite.",
-        )
+        for name, values in (("R_sin", R_sin), ("Z_cos", Z_cos)):
+            if values is not None and len(values) != k:
+                raise ValueError(
+                    f"{name} length {len(values)} does not match mode count {k}."
+                )
+        for values in (R_cos, Z_sin, R_sin, Z_cos):
+            if values is not None and not np.all(np.isfinite(values)):
+                raise ValueError("FourierWall coefficients must all be finite.")
 
         object.__setattr__(self, "m", m)
         object.__setattr__(self, "n", n)
@@ -154,22 +154,20 @@ class FourierWall:
         object.__setattr__(self, "R_sin", R_sin)
         object.__setattr__(self, "Z_cos", Z_cos)
 
-        # Check R > 0 and exclude cusps, pinches, and self-intersections.
-        # Determine the outward-normal sign via signed enclosed volume
-        # V_signed = int (1/2) R^2 (-dZ/dtheta) dtheta dphi.
-        m_max = max(abs(v) for v in m)
-        n_max = max(abs(v) for v in n)
-        is_ax = all(v == 0 for v in n)
+        object.__setattr__(self, "_outward_sign", self._validate_geometry())
+
+    def _validate_geometry(self):
+        """Check the wall and infer the outward normal sign from signed volume."""
+        m_max = max(map(abs, self.m))
+        n_max = max(map(abs, self.n))
         n_t = max(64, 8 * (m_max + 1))
-        n_p = 1 if is_ax else max(32, 8 * (n_max + 1))
+        n_p = 1 if n_max == 0 else max(32, 8 * (n_max + 1))
         th = np.linspace(0.0, 2.0 * np.pi, n_t, endpoint=False)
         ph = np.linspace(0.0, 2.0 * np.pi, n_p, endpoint=False)
-        dt = 2.0 * np.pi / n_t
-        dp = 2.0 * np.pi / n_p
         T, P = np.meshgrid(th, ph, indexing="ij")
         R, _, R_t, Z_t, R_p, Z_p = self._eval_raw(T.ravel(), P.ravel())
 
-        # 1. A continuous radius with a positive sample stays positive if
+        # A continuous radius with a positive sample stays positive if
         # (R, 0) never reaches the origin, even between nearby local minima.
         radius_error = "FourierWall reaches R <= 0 or is too close to the axis."
         errorif(np.min(R) <= 0, ValueError, radius_error)
@@ -182,115 +180,86 @@ class FourierWall:
             radius_error,
         )
 
-        # 2. Continuous minimum of poloidal speed |d(R,Z)/dtheta| and surface Jacobian
-        spd2_2d = (R_t**2 + Z_t**2).reshape(n_t, n_p)
-        max_spd2 = float(np.max(spd2_2d))
-        errorif(
-            max_spd2 <= 1e-30,
-            ValueError,
+        self._check_tangents((R_t**2 + Z_t**2).reshape(n_t, n_p), th, ph)
+        nr, nphi, nz = _normal_components(R, R_t, Z_t, R_p, Z_p)
+        n_norm = np.sqrt(nr**2 + nphi**2 + nz**2)
+        if float(np.min(n_norm)) <= 1e-12 * float(np.max(n_norm)):
+            raise ValueError(
+                "FourierWall has a vanishing surface Jacobian (degenerate surface)."
+            )
+        dvol = np.mean(0.5 * R**2 * (-Z_t)) * (2.0 * np.pi) ** 2
+        if abs(float(dvol)) < 1e-15:
+            raise ValueError(
+                "FourierWall has zero enclosed volume (degenerate surface)."
+            )
+
+        self._check_section_areas(m_max, ph)
+        self._check_simple_sections()
+        return 1.0 if dvol > 0.0 else -1.0
+
+    def _check_tangents(self, speed2, theta, phi):
+        """Refine local minima of squared poloidal speed to catch off-grid cusps."""
+        message = (
             "FourierWall has a degenerate poloidal tangent "
-            "(cusp or collapsed cross-section).",
+            "(cusp or collapsed cross-section)."
         )
-        min_spd2 = float(np.min(spd2_2d))
-        # Refine every grid local minimum of spd2 continuously to catch shifted cusps.
-        for k_flat in _local_minima_candidates(spd2_2d):
-            i0, j0 = np.unravel_index(int(k_flat), spd2_2d.shape)
-            if is_ax:
-                res = minimize_scalar(
-                    lambda t: float(self._pol_speed2(t, 0.0)),
-                    bounds=(th[i0] - dt, th[i0] + dt),
-                    method="bounded",
-                    options={"xatol": 1e-12},
+        peak = float(np.max(speed2))
+        if peak <= 1e-30:
+            raise ValueError(message)
+        minimum = float(np.min(speed2))
+        dt, dp = 2.0 * np.pi / len(theta), 2.0 * np.pi / len(phi)
+        for index in _local_minima_candidates(speed2):
+            i, j = np.unravel_index(int(index), speed2.shape)
+            if len(phi) == 1:
+                refined = _bounded_minimum(
+                    lambda t: self._pol_speed2(t, 0.0), theta[i], dt
                 )
-                if float(res.fun) < min_spd2:
-                    min_spd2 = float(res.fun)
+                minimum = min(minimum, refined)
             else:
-                for ph_init in (ph[j0], ph[j0] - 0.5 * dp, ph[j0] + 0.5 * dp):
+                for seed in (phi[j], phi[j] - 0.5 * dp, phi[j] + 0.5 * dp):
                     res = minimize(
-                        lambda x: float(self._pol_speed2(x[0], x[1])),
-                        [th[i0], ph_init],
+                        lambda x: self._pol_speed2(x[0], x[1]),
+                        [theta[i], seed],
                         method="Nelder-Mead",
                         options={"xatol": 1e-11, "fatol": 1e-16, "maxiter": 250},
                     )
-                    if float(res.fun) < min_spd2:
-                        min_spd2 = float(res.fun)
-                    if min_spd2 <= 1e-16 * max_spd2:
+                    minimum = min(minimum, float(res.fun))
+                    if minimum <= 1e-16 * peak:
                         break
-            if min_spd2 <= 1e-16 * max_spd2:
-                break
-        errorif(
-            min_spd2 <= 1e-16 * max_spd2,
-            ValueError,
-            "FourierWall has a degenerate poloidal tangent "
-            "(cusp or collapsed cross-section).",
-        )
+            if minimum <= 1e-16 * peak:
+                raise ValueError(message)
 
-        n_norm = np.sqrt(
-            (-R * Z_t) ** 2 + (Z_t * R_p - R_t * Z_p) ** 2 + (R * R_t) ** 2
-        )
-        errorif(
-            float(np.min(n_norm)) <= 1e-12 * float(np.max(n_norm)),
-            ValueError,
-            "FourierWall has a vanishing surface Jacobian (degenerate surface).",
-        )
-        dvol = np.mean(0.5 * R**2 * (-Z_t)) * (2.0 * np.pi) ** 2
-        errorif(
-            abs(float(dvol)) < 1e-15,
-            ValueError,
-            "FourierWall has zero enclosed volume (degenerate surface).",
-        )
+    def _check_section_areas(self, m_max, phi):
+        """Check signed area with exact poloidal quadrature and toroidal refinement."""
+        theta = np.linspace(0.0, 2.0 * np.pi, max(32, 2 * m_max + 4), endpoint=False)
 
-        # 3. Cross-section signed area consistency (exact in theta, continuous in phi)
-        n_t_area = max(32, 2 * m_max + 4)
-        th_area = np.linspace(0.0, 2.0 * np.pi, n_t_area, endpoint=False)
+        def slice_area(p):
+            """Return the signed area inside one poloidal cross section."""
+            r, z, rt, zt, _, _ = self._eval_raw(theta, np.full_like(theta, p))
+            return float(0.5 * np.mean(r * zt - z * rt) * 2.0 * np.pi)
 
-        def _slice_area(phi_val):
-            Ra, Za, Rta, Zta, _, _ = self._eval_raw(
-                th_area, np.full_like(th_area, phi_val)
-            )
-            return float(0.5 * np.mean(Ra * Zta - Za * Rta) * 2.0 * np.pi)
-
-        slice_areas = np.array([_slice_area(pv) for pv in ph])
-        area_scale = float(np.max(np.abs(slice_areas)))
-        area_sign = 1.0 if slice_areas[0] >= 0.0 else -1.0
-        min_signed_area = float(np.min(area_sign * slice_areas))
-        if not is_ax and area_scale >= 1e-15 and min_signed_area > 0.0:
-            signed_a = area_sign * slice_areas
-            if float(np.ptp(signed_a)) <= 1e-13 * area_scale:
-                a_dips = np.array([0], dtype=int)
+        areas = np.array([slice_area(p) for p in phi])
+        scale = float(np.max(np.abs(areas)))
+        sign = 1.0 if areas[0] >= 0.0 else -1.0
+        signed = sign * areas
+        minimum = float(np.min(signed))
+        if len(phi) > 1 and scale >= 1e-15 and minimum > 0.0:
+            dp = 2.0 * np.pi / len(phi)
+            if float(np.ptp(signed)) <= 1e-13 * scale:
+                dips = [0]
             else:
-                a_dips = np.flatnonzero(
-                    (signed_a <= np.roll(signed_a, 1))
-                    & (signed_a <= np.roll(signed_a, -1))
-                    & (
-                        (signed_a < np.roll(signed_a, 1))
-                        | (signed_a < np.roll(signed_a, -1))
-                    )
-                )
-                if a_dips.size == 0:
-                    a_dips = np.array([int(np.argmin(signed_a))], dtype=int)
-            for j_a in a_dips:
-                res_a = minimize_scalar(
-                    lambda p_v: area_sign * _slice_area(p_v),
-                    bounds=(ph[j_a] - dp, ph[j_a] + dp),
-                    method="bounded",
-                    options={"xatol": 1e-12},
-                )
-                min_signed_area = min(min_signed_area, float(res_a.fun))
-                if min_signed_area <= 1e-12 * area_scale:
+                dips = _periodic_dips(signed)
+                if not dips.size:
+                    dips = [np.argmin(signed)]
+            for j in dips:
+                refined = _bounded_minimum(lambda p: sign * slice_area(p), phi[j], dp)
+                minimum = min(minimum, refined)
+                if minimum <= 1e-12 * scale:
                     break
-        errorif(
-            area_scale < 1e-15
-            or min_signed_area <= 1e-12 * area_scale
-            or bool(np.any(slice_areas * slice_areas[0] <= 0.0)),
-            ValueError,
-            "FourierWall cross-section pinches or reverses orientation.",
-        )
-
-        # 4. Exclude coincident points over the full toroidal angle range.
-        self._check_simple_sections()
-
-        object.__setattr__(self, "_outward_sign", 1.0 if dvol > 0.0 else -1.0)
+        if scale < 1e-15 or minimum <= 1e-12 * scale or np.any(areas * areas[0] <= 0.0):
+            raise ValueError(
+                "FourierWall cross-section pinches or reverses orientation."
+            )
 
     @property
     def is_axisymmetric(self):
@@ -340,27 +309,19 @@ class FourierWall:
         ValueError
             If coordinates are invalid or a point is not strictly inside.
         """
-        R_arr = np.asarray(R, dtype=np.float64).ravel()
-        phi_arr = np.asarray(phi, dtype=np.float64).ravel()
-        Z_arr = np.asarray(Z, dtype=np.float64).ravel()
+        coords = [np.asarray(v, dtype=np.float64).ravel() for v in (R, phi, Z)]
+        r, angles, z = coords
         errorif(
-            not (R_arr.size == phi_arr.size == Z_arr.size and R_arr.size > 0),
+            not (r.size == angles.size == z.size and r.size > 0),
             ValueError,
             f"{label} arrays R, phi, Z must be non-empty and have matching sizes.",
         )
         errorif(
-            not (
-                np.all(np.isfinite(R_arr))
-                and np.all(np.isfinite(phi_arr))
-                and np.all(np.isfinite(Z_arr))
-            ),
+            not all(np.all(np.isfinite(v)) for v in coords),
             ValueError,
             f"{label} coordinates must all be finite.",
         )
-
-        Surface.from_wall(self).check_points(
-            np.column_stack((R_arr, Z_arr)), phi_arr, label
-        )
+        Surface.from_wall(self).check_points(np.column_stack((r, z)), angles, label)
 
     def check_encloses_surface(
         self, eval_plasma_rz, n_theta, n_zeta, nfp, label="plasma boundary"
@@ -481,12 +442,8 @@ class FourierWall:
         theta = np.asarray(theta, dtype=np.float64)
         zeta = np.asarray(zeta, dtype=np.float64)
         R, Z, R_t, Z_t, R_p, Z_p = self._eval_raw(theta, zeta)
-        # Right-handed cylindrical (R_hat, phi_hat, Z_hat):
-        # e_theta = (R_t, 0, Z_t), e_phi = (R_p, R, Z_p),
-        # e_theta x e_phi = (-R * Z_t, Z_t * R_p - R_t * Z_p, R * R_t).
-        n_vec = self._outward_sign * np.column_stack(
-            [-R * Z_t, Z_t * R_p - R_t * Z_p, R * R_t]
-        )
+        normal = _normal_components(R, R_t, Z_t, R_p, Z_p)
+        n_vec = self._outward_sign * np.column_stack(normal)
         n_norm = np.linalg.norm(n_vec, axis=-1)
         return {
             "R": R,
@@ -520,7 +477,8 @@ class FourierWall:
         R, _, R_t, Z_t, R_p, Z_p = self._eval_raw(T.ravel(), Z.ravel())
         e_t = np.sqrt(R_t**2 + Z_t**2)
         e_p = np.sqrt(R_p**2 + R**2 + Z_p**2)
-        dA = np.sqrt((-R * Z_t) ** 2 + (Z_t * R_p - R_t * Z_p) ** 2 + (R * R_t) ** 2)
+        nr, nphi, nz = _normal_components(R, R_t, Z_t, R_p, Z_p)
+        dA = np.sqrt(nr**2 + nphi**2 + nz**2)
         return float(np.sum(dA * (e_p / np.maximum(e_t, 1e-30))) / np.sum(dA))
 
     @classmethod

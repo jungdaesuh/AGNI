@@ -805,6 +805,7 @@ def phi_matrix_pest_walled(
     )
 
     def solve():
+        """Assemble and solve the coupled plasma and wall equations."""
         Phi_src_p = source_transform.matrices["direct1"][0][0][0]
         Phi_eval_p = eval_transform.matrices["direct1"][0][0][0]
         pinv_eval_p = eval_transform.matrices["pinv"]
@@ -818,47 +819,23 @@ def phi_matrix_pest_walled(
             phase_w = jnp.exp(1j * family * jnp.asarray(eval_grid_w.nodes[:, 2]))
             Phi_eval_w = phase_w[:, None] * Phi_eval_w
 
-        # (1, 1): D_pp - 1/2 on the plasma boundary (singular)
-        eval_p_d, src_p_d = _prune_data(
-            eval_data_p,
-            eval_grid_p,
-            source_data,
-            source_grid_p,
-            _kernel_dipole_plus_half,
+        # Let the singular integral select its geometry keys. Each diagonal
+        # block includes +1/2, so the plasma needs one jump subtracted below.
+        D_pp_plus_half = _D_plus_half(
+            {**eval_data_p, "Phi(x)": Phi_eval_p},
+            {**source_data, "Phi": Phi_src_p},
+            interpolator,
+            basis_p,
+            chunk_size,
+            _D_quad=_D_quad,
+            family=family,
         )
-        eval_p_d["Phi(x)"] = Phi_eval_p
-        src_p_d["Phi"] = Phi_src_p
-        D_pp = (
-            _D_plus_half(
-                eval_p_d,
-                src_p_d,
-                interpolator,
-                basis_p,
-                chunk_size,
-                prune_data=False,
-                _D_quad=_D_quad,
-                family=family,
-            )
-            - Phi_eval_p
-        )
-
-        # (2, 2): -(D_ww + 1/2) on the conducting wall (singular)
-        eval_w_d, src_w_d = _prune_data(
-            wall_eval_data,
-            eval_grid_w,
-            wall_source_data,
-            source_grid_w,
-            _kernel_dipole_plus_half,
-        )
-        eval_w_d["Phi(x)"] = Phi_eval_w
-        src_w_d["Phi"] = Phi_src_w
-        neg_D_ww_plus_half = -_D_plus_half(
-            eval_w_d,
-            src_w_d,
+        D_ww_plus_half = _D_plus_half(
+            {**wall_eval_data, "Phi(x)": Phi_eval_w},
+            {**wall_source_data, "Phi": Phi_src_w},
             wall_interpolator,
             basis_w,
             wall_chunk_size,
-            prune_data=False,
             _D_quad=_D_quad,
             family=family,
         )
@@ -884,11 +861,9 @@ def phi_matrix_pest_walled(
         )
 
         # RHS single layers: S_pp (singular) and S_wp (smooth)
-        src_p_mono = dict(source_data)
-        src_p_mono["B0*n"] = Phi_src_p
         S_pp = _compute_single_layer_matrix(
             eval_data_p,
-            src_p_mono,
+            {**source_data, "B0*n": Phi_src_p},
             interpolator,
             chunk_size,
             ndim=basis_p.num_modes,
@@ -903,7 +878,7 @@ def phi_matrix_pest_walled(
             family=family,
         )
 
-        M = jnp.block([[D_pp, -D_pw], [D_wp, neg_D_ww_plus_half]])
+        M = jnp.block([[D_pp_plus_half - Phi_eval_p, -D_pw], [D_wp, -D_ww_plus_half]])
         if family == 0:
             m0_idx = _constant_mode_index(basis_w)
             col_w0 = basis_p.num_modes + m0_idx
