@@ -305,7 +305,18 @@ class FourierWall:
         )
 
     def check_nfp(self, nfp):
-        """Raise ``ValueError`` unless the wall is ``nfp``-period periodic."""
+        """Check that the wall repeats over one field period.
+
+        Parameters
+        ----------
+        nfp : int
+            Number of field periods.
+
+        Raises
+        ------
+        ValueError
+            If a toroidal mode number is not a multiple of ``nfp``.
+        """
         nfp = int(nfp)
         bad = [v for v in self.n if v % nfp != 0]
         errorif(
@@ -315,8 +326,20 @@ class FourierWall:
         )
 
     def check_encloses(self, R, phi, Z, label="plasma boundary"):
-        """Raise ``ValueError`` unless all cylindrical points ``(R, phi, Z)`` are
-        finite and lie strictly inside the toroidal domain enclosed by this wall."""
+        """Check points against the wall at their toroidal angles.
+
+        Parameters
+        ----------
+        R, phi, Z : array_like
+            Equal-length cylindrical coordinates in metres and radians.
+        label : str
+            Name of the point set in error messages.
+
+        Raises
+        ------
+        ValueError
+            If coordinates are invalid or a point is not strictly inside.
+        """
         R_arr = np.asarray(R, dtype=np.float64).ravel()
         phi_arr = np.asarray(phi, dtype=np.float64).ravel()
         Z_arr = np.asarray(Z, dtype=np.float64).ravel()
@@ -339,41 +362,26 @@ class FourierWall:
             np.column_stack((R_arr, Z_arr)), phi_arr, label
         )
 
-    def _signed_clearance_point(self, r_p, z_p, phi_p, th_init):
-        """Exact smooth signed clearance from ``(r_p, z_p)`` to the wall slice at
-        ``phi_p`` (positive strictly inside, zero on wall, negative outside), with
-        zero polygon sagitta error."""
-        Rw, Zw, _, _, _, _ = self._eval_raw(th_init, np.full_like(th_init, phi_p))
-        d2_g = (Rw - r_p) ** 2 + (Zw - z_p) ** 2
-        u0 = float(th_init[int(np.argmin(d2_g))])
-        du = 2.0 * np.pi / th_init.size
-        res = minimize_scalar(
-            lambda u: float(
-                (lambda rv: (rv[0][0] - r_p) ** 2 + (rv[1][0] - z_p) ** 2)(
-                    self._eval_raw([u], [phi_p])
-                )
-            ),
-            bounds=(u0 - du, u0 + du),
-            method="bounded",
-            options={"xatol": 1e-12},
-        )
-        u_star = float(res.x)
-        r_w, z_w, rt_w, zt_w, _, _ = self._eval_raw([u_star], [phi_p])
-        dr = r_p - float(r_w[0])
-        dz = z_p - float(z_w[0])
-        # Outward normal in the (R, Z) plane is _outward_sign * (-Z_t, R_t) / |tangent|.
-        nt_norm = max(float(np.hypot(rt_w[0], zt_w[0])), 1e-30)
-        n_r = self._outward_sign * (-float(zt_w[0])) / nt_norm
-        n_z = self._outward_sign * float(rt_w[0]) / nt_norm
-        return -(dr * n_r + dz * n_z)
-
     def check_encloses_surface(
         self, eval_plasma_rz, n_theta, n_zeta, nfp, label="plasma boundary"
     ):
         """Check the periodic interpolant of a resolved plasma boundary.
 
-        Supply enough nodes to resolve both angular spectra over one period
-        of the joint geometry. Contact and unresolved clearance are rejected.
+        Parameters
+        ----------
+        eval_plasma_rz : callable
+            Return R and Z in metres at paired poloidal and toroidal angles.
+        n_theta, n_zeta : int
+            Samples resolving both angular spectra over one common period.
+        nfp : int
+            Number of common field periods.
+        label : str
+            Name of the surface in error messages.
+
+        Raises
+        ------
+        ValueError
+            If the surfaces touch, intersect or have unresolved clearance.
         """
         nt = max(64, int(n_theta))
         nz = 1 if int(n_zeta) == 1 else max(32, int(n_zeta))
@@ -492,7 +500,20 @@ class FourierWall:
         }
 
     def aspect_ratio_params(self, n_theta=64, n_zeta=16, nfp=1):
-        """Area-weighted mean ``|e_phi| / |e_theta|`` on the wall for BIEST support."""
+        """Estimate the aspect ratio for the singular quadrature.
+
+        Parameters
+        ----------
+        n_theta, n_zeta : int
+            Numbers of poloidal and toroidal samples per field period.
+        nfp : int
+            Number of field periods.
+
+        Returns
+        -------
+        float
+            Area-weighted mean of ``|e_phi| / |e_theta|``.
+        """
         th = np.linspace(0.0, 2.0 * np.pi, n_theta, endpoint=False)
         ze = np.linspace(0.0, 2.0 * np.pi / nfp, n_zeta, endpoint=False)
         T, Z = np.meshgrid(th, ze, indexing="ij")
@@ -504,8 +525,18 @@ class FourierWall:
 
     @classmethod
     def circular_torus(cls, R0, a_wall):
-        """Axisymmetric circular-cross-section torus of major radius ``R0`` and
-        minor radius ``a_wall``."""
+        """Build an axisymmetric torus with circular cross-section.
+
+        Parameters
+        ----------
+        R0, a_wall : float
+            Major and minor radii in metres, with 0 < a_wall < R0.
+
+        Returns
+        -------
+        FourierWall
+            Wall centred on the midplane.
+        """
         errorif(
             not (a_wall > 0.0 and R0 > a_wall),
             ValueError,

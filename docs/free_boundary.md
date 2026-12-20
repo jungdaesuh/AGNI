@@ -155,7 +155,8 @@ gamma2, v, residual = agnimhd.eigenpair(eq_data, diffmat)
 ```
 
 The wall must be smooth, non-self-intersecting, strictly enclose the plasma
-boundary, and share a period divisor with `NFP`. For `AgniStability`, the wall
+boundary, and use toroidal mode numbers that are multiples of `NFP`. For
+`AgniStability`, the wall
 geometry is held fixed while derivatives propagate through the coupled
 two-surface vacuum response with respect to the plasma equilibrium parameters.
 
