@@ -412,6 +412,32 @@ def test_current_consistency_on_shipped_fixtures_and_perturbation(eq_data, dshap
     assert scaled.current_consistency() == pytest.approx(float(201 / 10201), rel=1e-12)
 
 
+def test_current_consistency_nonuniform_l2_discrepancy():
+    """A discrepancy at just one node distinguishes the relative L2 and L1 norms."""
+    ones = np.ones(3)
+    fields = {key: ones for key in REQUIRED_ARRAYS}
+    # e_theta = (2, 0), e_zeta = (-1, 3). With iota = p_r / psi_r = 1,
+    # J^theta = (3, -1, 1), giving Cartesian currents (4, 6), (0, -6), (2, 0).
+    fields.update(
+        g_vv=4 * ones,
+        g_vp=-2 * ones,
+        g_pp=10 * ones,
+        g_rv=np.zeros(3),
+        g_rp=np.zeros(3),
+        sqrtg=6 * ones,
+        psi_r=[-1, -2, -3],
+        p_r=[-1, -2, -3],
+        J_sup_zeta=[2, -2, 0],
+        abs_J=[7, 6, 2],
+        finite_n_instability_drive=np.zeros(3),
+    )
+    eq = EquilibriumData(n_rho=3, n_theta=1, n_zeta=1, a=2, **fields)
+
+    # Reconstructed squares (52, 36, 4) differ from (49, 36, 4) by (3, 0, 0).
+    expected = 3 / np.sqrt(49**2 + 36**2 + 4**2)
+    assert eq.current_consistency() == pytest.approx(expected, rel=1e-14)
+
+
 def test_current_consistency_edge_cases():
     """Vacuum, inconsistent zero ``abs_J``, ``iota=0``, and invalid inputs."""
     eq = _tiny()
