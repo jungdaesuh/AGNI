@@ -1,9 +1,7 @@
 """Adapters from equilibrium codes to :class:`agnimhd.EquilibriumData`.
 
-Optional equilibrium packages are imported lazily or guarded at module scope,
-so :mod:`agnimhd.adapters` remains importable without them: DESC is required
-only by the DESC adapters, and optional netCDF4/h5py readers are guarded in
-the VMEC adapter.
+The DESC adapters and the VMEC HDF5 reader import their optional
+dependencies only when needed.
 """
 
 from .desc import from_desc

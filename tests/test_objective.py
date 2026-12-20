@@ -914,8 +914,8 @@ def test_desc_is_not_a_dependency():
 
 
 def test_optional_extras_are_not_imported_eagerly():
-    """h5py and matplotlib are optional extras: only their functions import them."""
-    assert not {"h5py", "matplotlib"} & _imported_by_agnimhd()
+    """Importing the package leaves optional readers and plotting unloaded."""
+    assert not {"h5py", "netCDF4", "matplotlib"} & _imported_by_agnimhd()
 
 
 def test_dense_mg_path_with_a_stand_in_solve(

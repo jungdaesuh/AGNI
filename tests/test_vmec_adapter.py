@@ -1,5 +1,8 @@
 """Analytic VMEC++ fixtures and independent coordinate and field checks."""
 
+import dataclasses
+import sys
+
 import numpy as np
 import pytest
 from scipy.io import netcdf_file
@@ -233,10 +236,9 @@ def _build_analytic_wout_dict(
     currvmnc = np.zeros((ns, mnmax_nyq), dtype=np.float64)
     currumnc[1:-1] = (-xn_nyq[None, :] * bsubsmns[1:-1] - dv_ds) / _VMEC_MU_0
     currvmnc[1:-1] = (-xm_nyq[None, :] * bsubsmns[1:-1] + du_ds) / _VMEC_MU_0
-    currumnc[0] = 2.0 * currumnc[1] - currumnc[2]
-    currvmnc[0] = 2.0 * currvmnc[1] - currvmnc[2]
-    currumnc[-1] = 2.0 * currumnc[-2] - currumnc[-3]
-    currvmnc[-1] = 2.0 * currvmnc[-2] - currvmnc[-3]
+    for curr in (currumnc, currvmnc):
+        curr[0] = np.where(xm_nyq <= 1, 2.0 * curr[1] - curr[2], 0.0)
+        curr[-1] = 2.0 * curr[-2] - curr[-3]
 
     if shift_bsubsmns_half:
         # Deliberate mutation: misplace bsubsmns onto half-grid average.
@@ -586,8 +588,8 @@ def test_malformed_wout_errors(tmp_path, monkeypatch):
 
     p_h5 = tmp_path / "wout_no_reader.h5"
     p_h5.write_bytes(b"\x89HDF\r\n\x1a\n")
-    monkeypatch.setattr(_vmec_adapter, "_netcdf4", None)
-    monkeypatch.setattr(_vmec_adapter, "_h5py", None)
+    monkeypatch.setitem(sys.modules, "netCDF4", None)
+    monkeypatch.setitem(sys.modules, "h5py", None)
     with pytest.raises(ImportError, match="requires netCDF4 or h5py"):
         load_vmec_wout(p_h5)
 
@@ -602,8 +604,7 @@ def test_h5py_reader_when_netcdf4_absent(tmp_path, monkeypatch):
         for name, arr in raw.items():
             f.create_dataset(name, data=np.asarray(arr))
     reference = load_vmec_wout(_write_netcdf3_wout(tmp_path / "reference.nc", raw))
-    monkeypatch.setattr(_vmec_adapter, "_netcdf4", None)
-    monkeypatch.setattr(_vmec_adapter, "_h5py", _h5py)
+    monkeypatch.setitem(sys.modules, "netCDF4", None)
     wout = load_vmec_wout(p_h5)
     np.testing.assert_allclose(wout.rmnc, reference.rmnc, rtol=0, atol=0)
     assert wout.writer_check.verified
@@ -1118,3 +1119,154 @@ def test_extreme_toroidal_mode_index(monkeypatch, name):
         raw[name][-1] = value
         with pytest.raises(ValueError, match="Toroidal mode index"):
             load_vmec_wout("unused.nc")
+
+
+@pytest.mark.parametrize("key", ["currumnc", "currvmnc"])
+def test_writer_check_enforces_current_endpoints(tmp_path, key):
+    """Both ends affect interpolation even when the interior curl is correct."""
+    for row, m in ((-1, 0), (0, 1), (0, 2)):
+        raw = _build_analytic_wout_dict(ns=17)
+        mode = np.flatnonzero((raw["xm_nyq"] == m) & (raw["xn_nyq"] == 0))[0]
+        raw[key][row, mode] += 1e5
+        path = _write_netcdf3_wout(tmp_path / "endpoint.nc", raw)
+        with pytest.raises(ValueError, match="writer-grid self-check failed"):
+            load_vmec_wout(path)
+        wout = load_vmec_wout(path, verify_writer_grid=False)
+        assert not wout.writer_check.verified
+        error = getattr(wout.writer_check, key[:-3] + "_max_abs")
+        assert error == pytest.approx(1e5)
+
+
+@pytest.mark.parametrize("signgs", [-1, 1])
+def test_hidden_surface_fold_and_nearby_positive_chart(tmp_path, signgs):
+    """At the last node the derivative is k * (cos(u) - 0.1)**2 + minimum."""
+    basis = Basis(6, 11, 1, mpol=4)
+    a = float(basis.nodes_and_diffmat(1)[0]["rho"][-1])
+    for minimum in (-0.002, 0.002):
+        raw = _build_analytic_wout_dict(ns=17, nfp=1, signgs=signgs, eps_3d=0.0)
+        k = (1 - minimum) / 0.51
+        # Modes 2 and 4 are the (1, 0) and (2, 0) sine harmonics.
+        for coeff, s in (
+            (raw["lmns"][1:], (np.arange(1, 17) - 0.5) / 16),
+            (raw["lmns_full"], np.arange(17) / 16),
+        ):
+            coeff[:] = 0
+            coeff[:, 2] = -0.2 * k * np.sqrt(s) / a
+            coeff[:, 4] = 0.25 * k * s / a**2
+        path = _write_netcdf3_wout(tmp_path / "chart.nc", raw)
+        if minimum < 0:
+            with pytest.raises(ValueError, match="chart"):
+                from_vmec(path, basis)
+        else:
+            assert vmec_diagnostics(path, basis).min_chart_jacobian > 0
+
+
+def test_3d_current_on_circular_surfaces(tmp_path):
+    """A curl-consistent 3D field can have axisymmetric R, Z and lambda."""
+    raw = _build_analytic_wout_dict(ns=17, nfp=1, eps_3d=0.0)
+    raw["ntor"] = np.int32(1)
+    i = np.flatnonzero((raw["xm_nyq"] == 0) & (raw["xn_nyq"] == 1))[0]
+    raw["bsubumnc"][1:, i] += 0.01 * (np.arange(1, 17) - 0.5) / 16
+    raw["currvmnc"][:, i] += 0.01 / _VMEC_MU_0
+    wout = load_vmec_wout(_write_netcdf3_wout(tmp_path / "flux3d.nc", raw))
+    fine = Basis(6, 11, 5, mpol=4, ntor=1)
+    one = fine.coarse(n_zeta=1)
+    eq, _ = from_vmec(wout, fine, direct_current=True)
+    assert np.ptp(eq.reshape(eq.J_sup_zeta), axis=-1).max() > 0
+    with pytest.raises(ValueError, match="basis.n_zeta == 1"):
+        from_vmec(wout, one)
+    with pytest.raises(ValueError, match="coarse.n_zeta == 1"):
+        from_vmec(wout, fine, coarse=one)
+    with pytest.raises(ValueError, match="nonzero 3D"):
+        vmec_diagnostics(wout, one)
+
+
+def test_coarse_basis_must_match_non_angular_settings(tmp_path):
+    """The coarse operator and equilibrium must share the same radial nodes."""
+    raw = _build_analytic_wout_dict(ns=17)
+    path = _write_netcdf3_wout(tmp_path / "coarse.nc", raw)
+    fine = Basis(6, 11, 5, mpol=3, ntor=1)
+    coarse = fine.coarse(9, 3)
+    with pytest.raises(ValueError, match="coarse"):
+        from_vmec(path, fine, coarse=dataclasses.replace(coarse, radial="lobatto"))
+    _, _, (eq, _, _) = from_vmec(path, fine, coarse=coarse)
+    assert eq.resolution == (6, 9, 3)
+
+
+def test_preloaded_copy_rechecks_live_arrays(tmp_path):
+    """A copied check cannot vouch for different arrays."""
+    raw = _build_analytic_wout_dict(ns=17)
+    wout = load_vmec_wout(_write_netcdf3_wout(tmp_path / "copy.nc", raw))
+    stale = dataclasses.replace(wout, currvmnc=2 * wout.currvmnc)
+    basis = Basis(6, 9, 5, mpol=3, ntor=1)
+    with pytest.raises(ValueError, match="writer-grid self-check failed"):
+        from_vmec(stale, basis)
+    diag = vmec_diagnostics(stale, basis, verify_writer_grid=False)
+    assert not diag.writer_verified
+    assert diag.writer_currv_rel_l2 == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="currvmnc must have shape"):
+        load_vmec_wout(dataclasses.replace(wout, currvmnc=wout.currvmnc[:, :1]))
+    assert load_vmec_wout(wout).writer_check.verified
+
+
+def test_axisymmetric_curl_roundoff_and_zero_edge(tmp_path):
+    """Differentiation amplifies tiny Fourier residuals in a weak current."""
+    ns = 101
+    raw = _build_analytic_wout_dict(ns=ns, nfp=1, eps_3d=0.0)
+    nz = np.flatnonzero((raw["xm_nyq"] == 0) & (raw["xn_nyq"] == 1))[0]
+    for key in ("bsubsmns", "bsubumnc", "bsubvmnc", "currumnc", "currvmnc"):
+        raw[key][:] = 0
+    b = raw["bsubvmnc"][1:]
+    b[:, 0] = 1 + 0.01 * (np.arange(ns - 1) + 0.5) / (ns - 1)
+    b[:, nz] = 0.01 * np.finfo(float).eps * (-1.0) ** np.arange(ns - 1)
+    j = raw["currumnc"]
+    j[1:-1] = -np.diff(b, axis=0) * (ns - 1) / _VMEC_MU_0
+    j[0] = 2 * j[1] - j[2]
+    j[-1] = 2 * j[-2] - j[-3]
+    path = _write_netcdf3_wout(tmp_path / "roundoff.nc", raw)
+    w = load_vmec_wout(path)
+    assert w.is_axisymmetric
+    one = Basis(6, 11, 1, mpol=4)
+    from_vmec(w, one, direct_current=True)
+    partial = dataclasses.replace(w, currvmnc=None)
+    assert not vmec_diagnostics(partial, one, verify_writer_grid=False).writer_verified
+    from_vmec(partial, one, direct_current=True, verify_writer_grid=False)
+
+    # A small residual in one Fourier mode cannot explain another mode.
+    other = np.flatnonzero((raw["xm_nyq"] == 0) & (raw["xn_nyq"] == 2))[0]
+    spurious = j.copy()
+    spurious[:, nz] = 0
+    spurious[:, other] = 1e-10 * np.max(np.abs(j))
+    noisy = w.bsubvmnc.copy()
+    noisy[1:, nz] = 1e-14
+    mixed = dataclasses.replace(w, bsubvmnc=noisy, currumnc=spurious)
+    with pytest.raises(ValueError, match="nonzero 3D"):
+        from_vmec(mixed, one, direct_current=True)
+    with pytest.raises(ValueError, match="nonzero 3D"):
+        from_vmec(
+            dataclasses.replace(mixed, currvmnc=None), one, verify_writer_grid=False
+        )
+
+    # Dropping a weak component's entire edge row must still fail.
+    raw["bsubumnc"][1:, 0] = 0.008 * _VMEC_MU_0 * (np.arange(ns - 1) + 0.5) / (ns - 1)
+    for value in (0.008, 0.0):
+        raw["currvmnc"][:-1, 0] = value
+        with pytest.raises(ValueError, match="writer-grid self-check"):
+            load_vmec_wout(_write_netcdf3_wout(tmp_path / "zero.nc", raw))
+
+
+def test_zero_current_cancellation(tmp_path):
+    """Exact dyadic data can leave a residual when divided by rounded 1/49."""
+    raw = _build_analytic_wout_dict(ns=50, nfp=1, eps_3d=0.0)
+    for key in ("bsubsmns", "bsubumnc", "bsubvmnc", "currumnc", "currvmnc"):
+        raw[key][:] = 0
+    i = np.flatnonzero((raw["xm_nyq"] == 2) & (raw["xn_nyq"] == 0))[0]
+    raw["bsubvmnc"][1:, 0] = 1
+    raw["bsubumnc"][1:, i] = (np.arange(49) + 0.5) / 1024
+    raw["bsubsmns"][1:-1, i] = 49 / 2048
+    w = load_vmec_wout(_write_netcdf3_wout(tmp_path / "vacuum.nc", raw))
+    assert w.writer_check.verified
+    changed = w.bsubsmns.copy()
+    changed[3, i] += 0.004 * _VMEC_MU_0
+    with pytest.raises(ValueError, match="writer-grid self-check"):
+        load_vmec_wout(dataclasses.replace(w, bsubsmns=changed))

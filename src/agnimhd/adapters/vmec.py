@@ -17,7 +17,7 @@ VMEC++ grid and sign conventions
 """
 
 import logging
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
@@ -27,16 +27,6 @@ from scipy.io import netcdf_file
 
 from ..backend import errorif
 from ..equilibrium import EquilibriumData
-
-try:
-    import netCDF4 as _netcdf4
-except ImportError:
-    _netcdf4 = None
-
-try:
-    import h5py as _h5py
-except ImportError:
-    _h5py = None
 
 __all__ = [
     "VmecDiagnostics",
@@ -302,6 +292,19 @@ def _check_unique_mode_pairs(xm, xn, name_m, name_n):
     )
 
 
+def _axisymmetric(xn, *fields):
+    """Ignore projection roundoff, scaled separately for each Fourier field."""
+    nonzero = xn != 0
+    if not np.any(nonzero):
+        return True
+    tol = 64 * np.finfo(np.float64).eps
+    return all(
+        np.max(np.abs(a[:, nonzero])) <= tol * np.max(np.abs(a))
+        for a in fields
+        if a is not None
+    )
+
+
 def _check_axisymmetric_basis(wout, basis, *, label="basis"):
     """Reject ``n_zeta == 1`` bases when ``wout`` has nonzero 3D harmonics."""
     errorif(
@@ -347,20 +350,27 @@ def _read_raw_wout(path):
         with netcdf_file(str(p), "r", mmap=False) as f:
             return {k: np.array(v.data, copy=True) for k, v in f.variables.items()}
     if magic[:4] == b"\x89HDF":
-        if _netcdf4 is not None:
-            with _netcdf4.Dataset(str(p), "r") as f:
+        try:
+            import netCDF4
+        except ImportError:
+            pass
+        else:
+            with netCDF4.Dataset(str(p), "r") as f:
                 f.set_auto_mask(False)
                 return {k: np.array(v[...], copy=True) for k, v in f.variables.items()}
-        if _h5py is not None:
-            with _h5py.File(str(p), "r") as f:
-                return {
-                    k: np.array(v[...], copy=True)
-                    for k, v in f.items()
-                    if isinstance(v, _h5py.Dataset)
-                }
-        raise ImportError(
-            f"{p} is NetCDF4/HDF5, which requires netCDF4 or h5py to read."
-        )
+
+        try:
+            import h5py
+        except ImportError as exc:
+            raise ImportError(
+                f"{p} is NetCDF4/HDF5, which requires netCDF4 or h5py to read."
+            ) from exc
+        with h5py.File(str(p), "r") as f:
+            return {
+                k: np.array(v[...], copy=True)
+                for k, v in f.items()
+                if isinstance(v, h5py.Dataset)
+            }
     raise ValueError(
         f"{p} is not a recognized NetCDF3 or NetCDF4/HDF5 VMEC wout file "
         f"(magic bytes {magic[:4]!r})."
@@ -568,7 +578,7 @@ def _check_writer_grid(
     verify_writer_grid,
     tol,
 ):
-    """Verify full-grid ``bsubsmns`` / ``currumnc`` / ``currvmnc`` consistency."""
+    """Check full-grid currents and whether their harmonics permit one plane."""
     lmns_edge_diff = None
     if lmns_full is not None:
         lmns_at_1 = _eval_mirrored_radial(
@@ -576,64 +586,88 @@ def _check_writer_grid(
         )[0][0]
         lmns_edge_diff = float(np.max(np.abs(lmns_full[-1] - lmns_at_1)))
 
-    if currumnc is None or currvmnc is None:
-        errorif(
-            verify_writer_grid,
-            ValueError,
-            "Unsupported VMEC writer: currumnc and currvmnc are required when "
-            "verify_writer_grid=True to verify full-grid bsubsmns placement.",
-        )
-        return VmecWriterCheck(
-            verified=False,
-            curru_rel_l2=float("nan"),
-            currv_rel_l2=float("nan"),
-            curru_max_abs=float("nan"),
-            currv_max_abs=float("nan"),
-            lmns_full_edge_max_abs=lmns_edge_diff,
-            has_lmns_full=lmns_full is not None,
-            tolerance=float(tol),
-        )
+    missing = currumnc is None or currvmnc is None
+    errorif(
+        missing and verify_writer_grid,
+        ValueError,
+        "Unsupported VMEC writer: currumnc and currvmnc are required when "
+        "verify_writer_grid=True to verify full-grid bsubsmns placement.",
+    )
+    nonzero = xn_nyq != 0
+    eps = np.finfo(float).eps
 
-    du_ds = _regularized_half_to_full_ds(bsubumnc, xm_nyq, ns)
-    dv_ds = _regularized_half_to_full_ds(bsubvmnc, xm_nyq, ns)
-    m_row = xm_nyq.astype(np.float64)[None, :]
-    n_row = xn_nyq.astype(np.float64)[None, :]
-    bs_int = bsubsmns[1:-1]
-    cu_calc = (-n_row * bs_int - dv_ds) / _VMEC_MU_0
-    cv_calc = (-m_row * bs_int + du_ds) / _VMEC_MU_0
-    cu_ref = currumnc[1:-1]
-    cv_ref = currvmnc[1:-1]
+    def current_error(stored, field, sign, modes):
+        """Check each supplied component even when its sibling is absent."""
+        if stored is None:
+            return float("nan"), float("nan"), True
 
-    cu_diff = cu_calc - cu_ref
-    cv_diff = cv_calc - cv_ref
-    cu_max = float(np.max(np.abs(cu_diff)))
-    cv_max = float(np.max(np.abs(cv_diff)))
-    cu_norm = float(np.linalg.norm(cu_ref))
-    cv_norm = float(np.linalg.norm(cv_ref))
-    h = 1.0 / (ns - 1)
-    # Fallback scale for strictly zero-current vacuum test equilibria.
-    b_scale = max(
-        float(np.linalg.norm(bsubumnc[1:])),
-        float(np.linalg.norm(bsubvmnc[1:])),
-        float(np.linalg.norm(bsubsmns[1:-1])),
-        1.0,
-    ) / (h * _VMEC_MU_0)
-    cu_rel = float(np.linalg.norm(cu_diff)) / (cu_norm if cu_norm > 0.0 else b_scale)
-    cv_rel = float(np.linalg.norm(cv_diff)) / (cv_norm if cv_norm > 0.0 else b_scale)
+        radial = sign * _regularized_half_to_full_ds(field, xm_nyq, ns)
+        angular = modes * bsubsmns[1:-1]
+        interior = (radial - angular) / _VMEC_MU_0
+        raw_max = 0.0
+        if not np.any(stored[1:-1]):
+            # Curl-free fields can cancel only to arithmetic precision. Even m
+            # differences are rounded after subtraction. Odd m regularizes
+            # each half-grid operand before subtracting, amplifying its error.
+            scale = np.where(
+                xm_nyq % 2,
+                (ns - 1) * (np.abs(field[1:-1]) + np.abs(field[2:])),
+                np.abs(radial),
+            )
+            limit = 32 * eps * (scale + np.abs(angular)) / _VMEC_MU_0
+            raw_max = float(np.max(np.abs(interior)))
+            interior = np.where(
+                np.isfinite(limit) & (np.abs(interior) <= limit), 0.0, interior
+            )
 
+        # VMEC++ ExtrapolateFullGridEnds uses the adjacent interior rows
+        # at each end and zeros the m > 1 axis modes. Test the ends separately
+        # so a long radial grid cannot dilute an endpoint discrepancy.
+        axis = np.where(xm_nyq <= 1, 2 * stored[1] - stored[2], 0.0)
+        edge = 2 * stored[-2] - stored[-3]
+        errors = []
+        # Radial differentiation can magnify field roundoff. Only allow it
+        # when the same harmonic agrees with its own curl, and is still small
+        # relative to this current component. The fields are checked separately.
+        peak = np.max(np.abs(stored))
+        symmetric = not np.any(np.abs(stored[:, nonzero]) > np.sqrt(eps) * peak)
+        for expected, ref in (
+            (interior, stored[1:-1]),
+            (axis, stored[0]),
+            (edge, stored[-1]),
+        ):
+            diff = expected - ref
+            if np.any(np.abs(diff[..., nonzero]) > 64 * eps * peak):
+                symmetric = False
+            scale = float(np.linalg.norm(ref))
+            # A wholly missing current or endpoint has unit relative error
+            # unless the independent prediction is zero too.
+            relative = (
+                float(np.linalg.norm(diff)) / scale
+                if scale
+                else float(np.any(expected))
+            )
+            errors.append((relative, float(np.max(np.abs(diff)))))
+        rel, maximum = np.max(errors, axis=0).tolist()
+        return rel, max(maximum, raw_max), symmetric
+
+    cu_rel, cu_max, symmetric_u = current_error(currumnc, bsubvmnc, -1, xn_nyq)
+    cv_rel, cv_max, symmetric_v = current_error(currvmnc, bsubumnc, 1, xm_nyq)
+    if missing:
+        cu_rel = cv_rel = cu_max = cv_max = float("nan")
     passed = (
         np.isfinite(cu_rel) and np.isfinite(cv_rel) and cu_rel <= tol and cv_rel <= tol
     )
     if verify_writer_grid and not passed:
         raise ValueError(
             "VMEC writer-grid self-check failed: stored currumnc/currvmnc do not "
-            "match regularized full-grid bsubsmns curl(B)/mu_0 "
+            "match the full-grid curl(B)/mu_0 and extrapolated current endpoints "
             f"(curru_rel_l2={cu_rel:.3e}, currv_rel_l2={cv_rel:.3e}, "
             f"curru_max_abs={cu_max:.3e}, currv_max_abs={cv_max:.3e}, "
             f"tol={tol:.3e}). This adapter expects the VMEC++ full-grid convention "
             "for bsubsmns/currumnc/currvmnc and half-grid for bsubumnc/bsubvmnc."
         )
-    return VmecWriterCheck(
+    check = VmecWriterCheck(
         verified=bool(passed),
         curru_rel_l2=cu_rel,
         currv_rel_l2=cv_rel,
@@ -643,6 +677,7 @@ def _check_writer_grid(
         has_lmns_full=lmns_full is not None,
         tolerance=float(tol),
     )
+    return check, symmetric_u and symmetric_v
 
 
 def _pack_toroidal_coeffs(coeff_rmn, xm, xn, parity, phi_1d):
@@ -779,8 +814,8 @@ def load_vmec_wout(
     verify_writer_grid : bool
         Check full-grid current coefficients against the curl of the field.
     writer_grid_tol : float
-        Relative tolerance for this check. Evaluation checks the default
-        tolerance again if the loaded data passed only a looser one.
+        Relative tolerance for this check. A preloaded equilibrium is checked
+        again against its current arrays at the requested tolerance.
 
     Returns
     -------
@@ -790,30 +825,17 @@ def load_vmec_wout(
     """
     tol = _check_tol(writer_grid_tol, "writer_grid_tol")
     if isinstance(wout_path, VmecWout):
-        needs_recheck = not bool(wout_path.writer_check.verified) or not (
-            float(wout_path.writer_check.tolerance) <= tol
-        )
-        if verify_writer_grid and needs_recheck:
-            check = _check_writer_grid(
-                wout_path.ns,
-                wout_path.xm,
-                wout_path.xm_nyq,
-                wout_path.xn_nyq,
-                wout_path.rho_half,
-                wout_path.lmns,
-                wout_path.lmns_full,
-                wout_path.bsubumnc,
-                wout_path.bsubvmnc,
-                wout_path.bsubsmns,
-                wout_path.currumnc,
-                wout_path.currvmnc,
-                True,
-                tol,
-            )
-            return replace(wout_path, writer_check=check)
-        return wout_path
-
-    raw = _read_raw_wout(wout_path)
+        # A frozen dataclass can still be copied with different arrays. Rebuild
+        # derived quantities and check the live fields as for a file.
+        raw = {k: v for k, v in vars(wout_path).items() if v is not None}
+        raw["version_"] = wout_path.version
+        if wout_path.aminor_p is not None:
+            raw["Aminor_p"] = wout_path.aminor_p
+        if wout_path.rmajor_p is not None:
+            raw["Rmajor_p"] = wout_path.rmajor_p
+        wout_path = wout_path.path
+    else:
+        raw = _read_raw_wout(wout_path)
     missing = [k for k in _REQUIRED_WOUT_KEYS if k not in raw]
     errorif(
         bool(missing),
@@ -1005,7 +1027,7 @@ def load_vmec_wout(
                 float(presf[-1]),
             )
 
-    writer_check = _check_writer_grid(
+    writer_check, symmetric_current = _check_writer_grid(
         ns=ns,
         xm=xm,
         xm_nyq=xm_nyq,
@@ -1028,20 +1050,25 @@ def load_vmec_wout(
         val = float(np.asarray(raw[key]).reshape(-1)[0])
         return val if np.isfinite(val) else None
 
-    nonzero_n = xn != 0
-    is_axisymmetric = bool(
-        not np.any(nonzero_n)
-        or (
-            np.all(rmnc[:, nonzero_n] == 0.0)
-            and np.all(zmns[:, nonzero_n] == 0.0)
-            and np.all(lmns[:, nonzero_n] == 0.0)
+    is_axisymmetric = (
+        _axisymmetric(xn, rmnc, zmns, lmns[1:], lmns_full)
+        and _axisymmetric(
+            xn_nyq,
+            gmnc[1:],
+            bmnc[1:],
+            bsubumnc[1:],
+            bsubvmnc[1:],
+            bsubsmns,
+            bsupumnc[1:],
+            bsupvmnc[1:],
         )
+        and symmetric_current
     )
 
     a_area = _compute_area_minor_radius(rmnc, zmns, xm, xn, nfp, rho_full)
 
     return VmecWout(
-        path=str(Path(wout_path).resolve()),
+        path=str(Path(wout_path).resolve()) if wout_path is not None else None,
         ns=ns,
         mpol=mpol,
         ntor=ntor,
@@ -1163,26 +1190,65 @@ def _solve_pest_u(lam_ac, lam_as, lam_bound_r, theta_pest, signgs):
     return u, max_res, min_d
 
 
-def _check_chart_margin_surfaces(lam_c, xm, xn):
-    """Return minimum ``1 + d(lambda)/du`` on an oversampled uniform grid."""
-    m_max = int(np.max(xm))
-    n_uniq = np.unique(xn)
-    n_u = max(32, 4 * (m_max + 1))
-    n_p = 1 if (n_uniq.size == 1 and int(n_uniq[0]) == 0) else max(16, 4 * n_uniq.size)
-    # Use normalized toroidal period [0, 2*pi/nfp) where n*phi spans
-    # integer multiples.
-    gcd_n = int(np.gcd.reduce(np.abs(n_uniq))) if np.any(n_uniq != 0) else 1
-    phi_s = np.linspace(0.0, 2.0 * np.pi / gcd_n, n_p, endpoint=False)
-    u_s = np.linspace(0.0, 2.0 * np.pi, n_u, endpoint=False)
-    ac, a_s, *_ = _pack_toroidal_coeffs(lam_c, xm, xn, "sin", phi_s)
-    ms = np.arange(m_max + 1, dtype=np.float64)
-    mu = np.outer(u_s, ms)
-    cmu, smu = np.cos(mu), np.sin(mu)
-    m1 = ms[None, :, None]
-    lam_u = np.einsum("rmz,tm->rtz", -ac * m1, smu) + np.einsum(
-        "rmz,tm->rtz", a_s * m1, cmu
+def _chart_sample_min(lam_c, xm, xn, n_u, n_p):
+    """Sample each surface on a periodic mesh, with n in periods of the mesh."""
+    phi = np.linspace(0.0, 2 * np.pi, n_p, endpoint=False)
+    ac, a_s, *_ = _pack_toroidal_coeffs(lam_c, xm, xn, "sin", phi)
+    ms = np.arange(ac.shape[1], dtype=np.float64)
+    mu = np.outer(np.linspace(0.0, 2 * np.pi, n_u, endpoint=False), ms)
+    m = ms[None, :, None]
+    lam_u = np.einsum("rmz,tm->rtz", -ac * m, np.sin(mu)) + np.einsum(
+        "rmz,tm->rtz", a_s * m, np.cos(mu)
     )
-    return float(np.min(1.0 + lam_u))
+    return 1.0 + np.min(lam_u, axis=(1, 2))
+
+
+def _check_chart_margin_surfaces(lam_c, xm, xn):
+    """Check the entire angular chart at each requested radius before inversion.
+
+    On a periodic cell, linear interpolation errs by at most h**2 max|f''| / 8.
+    Applying this to each angle bounds the gap between the minimum vertex value
+    and the true minimum. The reported diagnostic remains a sampled value.
+    """
+    period = int(np.gcd.reduce(xn)) or 1
+    n = xn // period
+    m = xm.astype(np.float64)
+    amp = np.abs(lam_c * m)
+    total = amp.sum(axis=1)
+    curvature_u = amp @ (m**2)
+    curvature_p = amp @ (n.astype(np.float64) ** 2)
+    n_u = max(32, 4 * (int(xm.max()) + 1))
+    n_p = max(16, 4 * np.unique(n).size) if np.any(n) else 1
+    # Keep a margin for floating-point evaluation of the Fourier sum.
+    slack = 16 * np.finfo(float).eps * xm.size * (1.0 + total)
+    rows = np.arange(len(lam_c))
+    minimum = np.inf
+    while rows.size:
+        # Limit both the sample grid and the poloidal trigonometric table.
+        if n_u * max(n_p, int(xm.max()) + 1) > 2**20:
+            raise ValueError("Could not establish a positive PEST chart margin.")
+        # Bound temporary storage independently of the number of radii.
+        batch = 2**21 // (n_u * n_p)
+        sample = np.empty(rows.size)
+        for start in range(0, rows.size, batch):
+            block = slice(start, start + batch)
+            sample[block] = _chart_sample_min(lam_c[rows[block]], xm, n, n_u, n_p)
+        if not np.isfinite(sample).all():
+            raise ValueError("Non-finite PEST chart derivative.")
+        minimum = min(minimum, float(sample.min()))
+        if minimum <= CHART_JACOBIAN_FLOOR:
+            return minimum
+        err_u = (2 * np.pi / n_u) ** 2 * curvature_u[rows] / 8
+        err_p = (2 * np.pi / n_p) ** 2 * curvature_p[rows] / 8
+        bound = np.maximum(1 - total[rows], sample - err_u - err_p)
+        uncertain = ~(bound > CHART_JACOBIAN_FLOOR + slack[rows])
+        rows = rows[uncertain]
+        if rows.size:
+            if err_u[uncertain].max() >= err_p[uncertain].max():
+                n_u *= 2
+            else:
+                n_p *= 2
+    return minimum
 
 
 def _evaluate_interior(
@@ -1692,7 +1758,7 @@ def from_vmec(
     density : bool
         Must be false. Supply mass density separately to the solver.
     coarse : Basis, optional
-        Fixed-boundary coarse grid for a two-level solve.
+        Use ``basis.coarse(n_theta, n_zeta)`` for a two-level solve.
     direct_current : bool
         Retain the radial and poloidal current components.
     verify_writer_grid : bool
@@ -1720,6 +1786,12 @@ def from_vmec(
     _check_axisymmetric_basis(wout, basis, label="basis")
     if coarse is not None:
         _check_axisymmetric_basis(wout, coarse, label="coarse")
+        errorif(
+            coarse != basis.coarse(coarse.n_theta, coarse.n_zeta),
+            ValueError,
+            "coarse must match basis.coarse(n_theta, n_zeta) so the equilibrium "
+            "and differentiation matrices use the same grid.",
+        )
     nodes, diffmat = basis.nodes_and_diffmat(wout.nfp, family)
     eq_data, _ = _evaluate_interior(
         wout,
