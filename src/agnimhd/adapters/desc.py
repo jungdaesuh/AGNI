@@ -125,9 +125,10 @@ def from_desc(
         Use stellarator symmetry: map and evaluate only one node of each mirror pair
         ``(theta, zeta) -> (-theta, -zeta)``, here and on the vacuum response's
         source grid, and fill in the rest with each quantity's parity
-        (:mod:`agnimhd.adapters._stellsym`). About half the work; the result
-        matches the full evaluation to the map tolerance (~1e-12). The source grid
-        itself stays the full lattice: the singular integral needs every node.
+        (:mod:`agnimhd.adapters._stellsym`). This roughly halves the work.
+        Field errors relative to a full evaluation can exceed the coordinate
+        map tolerance, especially for the small radial current. The source
+        grid stays the full lattice because the singular integral needs every node.
         Default ``eq.sym``; ``True`` on an asymmetric equilibrium raises.
     free_boundary : bool, optional
         Also store DESC's vacuum response of the boundary, ``phi_matrix_pest``

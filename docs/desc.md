@@ -40,8 +40,17 @@ JD coarse level. `agnimhd solve eq.h5 --res n_rho,n_theta,n_zeta` calls it.
 
 On a stellarator-symmetric equilibrium `from_desc` maps and evaluates only one
 node of each mirror pair (θ, ζ) → (−θ, −ζ) and fills in the rest with
-each field's parity, which halves the work. The result agrees with the full
-evaluation to 1e-10. `stellsym=False` evaluates every node.
+each field's parity, which roughly halves the work. `stellsym=False`
+evaluates every node. On the shipped low-resolution QH case, the fine and
+coarse grid tests compare the largest absolute difference with each field's
+peak magnitude on the full grid. With `direct_current=True`, the tolerances
+are 1e-8 of that peak for the small radial current `J^rho` and 1e-10 for
+`J^theta_PEST`. These are regression thresholds for this case.
+
+Keep the original equilibrium if you need to return to an older AGNI release.
+Readers that require all anisotropic fields together reject NPZ and HDF5
+files saved with just the two additional current components, even when both
+reader and writer use format version 4.
 
 `from_desc` converts through NumPy, so its output has no derivative, and
 `jax.grad(growth_rate)` raises ([The derivative](#the-derivative)).

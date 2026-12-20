@@ -11,7 +11,14 @@ import pytest
 from conftest import build_diffmat, fixture_basis, on_fewer_angles
 from scipy.constants import mu_0
 
-from agnimhd import AssemblyConfig, Basis, EquilibriumData, SolverConfig, eigenpair
+from agnimhd import (
+    AssemblyConfig,
+    Basis,
+    EquilibriumData,
+    SolverConfig,
+    eigenpair,
+    from_desc,
+)
 from agnimhd.assemble import (
     assemble_dense,
     assemble_rows,
@@ -259,6 +266,33 @@ def test_direct_bfkk_dense_matfree_rows_rings_match(small_eq, free_boundary, gam
         assert np.max(np.abs(blk - sub)) < 1e-11 * scale
 
 
+@pytest.mark.parametrize("gamma", [0.0, 5.0 / 3.0], ids=["g0", "g53"])
+@pytest.mark.parametrize("family", [0, 1, None], ids=["family0", "family1", "axisym"])
+def test_direct_bfkk_vector_dtypes(axisym_case, period_case, gamma, family):
+    """Both real and complex vectors must retain the full matrix response."""
+    if family is None:
+        eq, dm, _ = axisym_case
+    else:
+        eq, _ = period_case
+        basis = fixture_basis(eq.resolution)
+        dm = basis.nodes_and_diffmat(eq.NFP, family=family)[1]
+    cfg = AssemblyConfig(axisym=family is None, gamma=gamma, formulation="direct_bfkk")
+    A = np.asarray(assemble_dense(eq, dm, cfg)["A"])
+    op = matfree_operator(eq, dm, cfg)
+    rng = np.random.default_rng(37)
+    x = rng.standard_normal(op["n_keep"])
+    if family != 0:
+        assert np.max(np.abs((A @ x).imag)) > 1e-6
+    for v in (x, x + 1j * rng.standard_normal(x.size)):
+        expected = A @ v
+        actual = op["Ax"](jnp.asarray(v))
+        np.testing.assert_allclose(actual, expected, atol=1e-9, rtol=1e-11)
+        full = jnp.zeros(3 * eq.n_nodes, dtype=v.dtype).at[op["keep"]].set(v)
+        np.testing.assert_allclose(
+            op["Ax_full"](full)[op["keep"]], expected, atol=1e-9, rtol=1e-11
+        )
+
+
 def test_direct_bfkk_axisym_parity_and_families(axisym_case, period_case):
     """Complex Hermitian axisym, parity blocks, and nonzero toroidal families match."""
     # 1. Complex Hermitian axisymmetric case (n_mode_axisym = 1)
@@ -400,7 +434,6 @@ def test_direct_bfkk_from_desc_and_coarse_propagation():
     on both fine and coarse levels and agrees tightly with ``rearranged`` on a
     well-balanced equilibrium."""
     pytest.importorskip("desc")
-    from agnimhd import from_desc
 
     assert QH_DESC_FILE.is_file(), f"missing committed fixture: {QH_DESC_FILE}"
     basis = Basis(n_rho=8, n_theta=10, n_zeta=5, mpol=3, ntor=2, radial="zernike")
@@ -410,6 +443,22 @@ def test_direct_bfkk_from_desc_and_coarse_propagation():
     )
     assert eq.J_sup_rho is not None and eq.J_sup_theta is not None
     assert coarse[0].J_sup_rho is not None and coarse[0].J_sup_theta is not None
+
+    full, _, full_coarse = from_desc(
+        str(QH_DESC_FILE),
+        basis,
+        coarse=coarse_basis,
+        direct_current=True,
+        stellsym=False,
+    )
+    for mirrored, reference in ((eq, full), (coarse[0], full_coarse[0])):
+        for name, tol in (("J_sup_rho", 1e-8), ("J_sup_theta", 1e-10)):
+            current = np.asarray(getattr(reference, name))
+            peak = np.max(np.abs(current))
+            assert peak > 0
+            np.testing.assert_allclose(
+                getattr(mirrored, name), current, rtol=0, atol=tol * peak, err_msg=name
+            )
 
     # Check direct_bfkk agrees with anisotropy's isotropic-limit expectation on
     # smooth modes and gives a well-converged Hermitian dense eigenpair.

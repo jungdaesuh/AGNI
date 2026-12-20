@@ -1224,6 +1224,10 @@ def matfree_operator(eq, diffmat, config=None, density=None):
         """Apply the whitened operator to a full ``3 * n_total`` vector."""
         x = jnp.transpose(x_flat.reshape(3, n_total), axes=(1, 0))
         x = diagBsqinv * jnp.einsum("lij,lj->li", Linv_DT, x)
+        if use_direct_bfkk:
+            # The VJP pairs displacement and curl in both directions. A complex
+            # toroidal derivative requires both to be complex even for real x.
+            x = x.astype(jnp.result_type(x, operator_dtype(config, diffmat)))
         x = x.reshape((n_rho, n_theta, n_zeta, 3))
         xr, xu, xz = x[..., 0], x[..., 1], x[..., 2]
 
