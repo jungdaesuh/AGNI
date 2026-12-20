@@ -281,4 +281,8 @@ from the two factors ∂γ² above and the force-balance Jacobian.
 To diagnose sensitivity to nonzero force-balance residuals on an equilibrium,
 compare the default `"rearranged"` formulation against
 `AssemblyConfig(formulation="direct_bfkk")` with `from_desc(..., direct_current=True)`
-([Energy formulation](options.md#energy-formulation)).
+([Energy formulation](options.md#energy-formulation)). When evaluating a DESC
+equilibrium directly, `solve` and `AgniStability` reconstruct the currents.
+To use the supplied components, pass the arrays returned by
+`from_desc(..., direct_current=True)` and their differentiation matrix to
+`growth_rate` or `eigenpair`.

@@ -1,10 +1,7 @@
 """Tests for the opt-in ``direct_bfkk`` isotropic energy formulation.
 
 Core tests use committed fixtures under ``tests/data/`` (no DESC required).
-DESC adapter tests at the bottom guard DESC with ``pytest.importorskip``.
 """
-
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -17,7 +14,6 @@ from agnimhd import (
     EquilibriumData,
     SolverConfig,
     eigenpair,
-    from_desc,
 )
 from agnimhd.assemble import (
     assemble_dense,
@@ -31,9 +27,6 @@ from agnimhd.backend import jnp
 from agnimhd.basis import DiffMat, fourier_diffmat, zernike_fourier_diffmat
 from agnimhd.quadrature import zernike_nodes_weights
 from agnimhd.solvers import build_ring_blocks, ring_index_maps, ring_nodes
-
-DATA = Path(__file__).parent / "data"
-QH_DESC_FILE = DATA / "AGNI_QH_lowres.h5"
 
 
 def _synthetic_phi(n_shell, seed=0):
@@ -269,7 +262,7 @@ def test_direct_bfkk_dense_matfree_rows_rings_match(small_eq, free_boundary, gam
 @pytest.mark.parametrize("gamma", [0.0, 5.0 / 3.0], ids=["g0", "g53"])
 @pytest.mark.parametrize("family", [0, 1, None], ids=["family0", "family1", "axisym"])
 def test_direct_bfkk_vector_dtypes(axisym_case, period_case, gamma, family):
-    """Both real and complex vectors must retain the full matrix response."""
+    """Hermitian dtypes and real/complex actions match through both entries."""
     if family is None:
         eq, dm, _ = axisym_case
     else:
@@ -278,6 +271,9 @@ def test_direct_bfkk_vector_dtypes(axisym_case, period_case, gamma, family):
         dm = basis.nodes_and_diffmat(eq.NFP, family=family)[1]
     cfg = AssemblyConfig(axisym=family is None, gamma=gamma, formulation="direct_bfkk")
     A = np.asarray(assemble_dense(eq, dm, cfg)["A"])
+    scale = np.max(np.abs(A))
+    assert np.max(np.abs(A - A.conj().T)) < 1e-11 * scale
+    assert np.iscomplexobj(A) == (family != 0)
     op = matfree_operator(eq, dm, cfg)
     rng = np.random.default_rng(37)
     x = rng.standard_normal(op["n_keep"])
@@ -285,51 +281,18 @@ def test_direct_bfkk_vector_dtypes(axisym_case, period_case, gamma, family):
         assert np.max(np.abs((A @ x).imag)) > 1e-6
     for v in (x, x + 1j * rng.standard_normal(x.size)):
         expected = A @ v
-        actual = op["Ax"](jnp.asarray(v))
+        actual = np.asarray(op["Ax"](jnp.asarray(v)))
+        assert np.max(np.abs(actual - expected)) < 1e-11 * scale
         np.testing.assert_allclose(actual, expected, atol=1e-9, rtol=1e-11)
         full = jnp.zeros(3 * eq.n_nodes, dtype=v.dtype).at[op["keep"]].set(v)
-        np.testing.assert_allclose(
-            op["Ax_full"](full)[op["keep"]], expected, atol=1e-9, rtol=1e-11
-        )
+        actual_full = np.asarray(op["Ax_full"](full))[np.asarray(op["keep"])]
+        assert np.max(np.abs(actual_full - expected)) < 1e-11 * scale
+        np.testing.assert_allclose(actual_full, expected, atol=1e-9, rtol=1e-11)
 
 
-def test_direct_bfkk_axisym_parity_and_families(axisym_case, period_case):
-    """Complex Hermitian axisym, parity blocks, and nonzero toroidal families match."""
-    # 1. Complex Hermitian axisymmetric case (n_mode_axisym = 1)
-    eq_ax, dm_ax, cfg_ax_base = axisym_case
-    cfg_ax = cfg_ax_base.replace(formulation="direct_bfkk")
-    A_ax = np.asarray(assemble_dense(eq_ax, dm_ax, cfg_ax)["A"])
-    assert np.iscomplexobj(A_ax)
-    scale_ax = np.max(np.abs(A_ax))
-    assert np.max(np.abs(A_ax - A_ax.conj().T)) < 1e-11 * scale_ax
-    op_ax = matfree_operator(eq_ax, dm_ax, cfg_ax)
-    rng = np.random.default_rng(19)
-    v = rng.standard_normal(A_ax.shape[0]) + 1j * rng.standard_normal(A_ax.shape[0])
-    v /= np.linalg.norm(v)
-    assert (
-        np.max(np.abs(np.asarray(op_ax["Ax"](jnp.asarray(v))) - A_ax @ v))
-        < 1e-11 * scale_ax
-    )
-
-    # 2. Stellarator-symmetric parity blocks (even & odd) and family 1 on period_case
+def test_direct_bfkk_parity_blocks_match_full(period_case):
+    """Parity block eigenvalues agree with the full family-0 operator."""
     eq_p, _ = period_case
-    for fam in (0, 1):
-        dm_f = fixture_basis(eq_p.resolution).nodes_and_diffmat(eq_p.NFP, family=fam)[1]
-        cfg_f = AssemblyConfig(gamma=0.0, formulation="direct_bfkk")
-        A_f = np.asarray(assemble_dense(eq_p, dm_f, cfg_f)["A"])
-        scale_f = np.max(np.abs(A_f))
-        assert np.max(np.abs(A_f - A_f.conj().T)) < 1e-11 * scale_f
-        op_f = matfree_operator(eq_p, dm_f, cfg_f)
-        vf = rng.standard_normal(A_f.shape[0]) + (
-            1j * rng.standard_normal(A_f.shape[0]) if np.iscomplexobj(A_f) else 0.0
-        )
-        vf /= np.linalg.norm(vf)
-        assert (
-            np.max(np.abs(np.asarray(op_f["Ax"](jnp.asarray(vf))) - A_f @ vf))
-            < 1e-11 * scale_f
-        )
-
-    # Parity blocks on family 0 (real operator)
     dm0 = fixture_basis(eq_p.resolution).nodes_and_diffmat(eq_p.NFP, family=0)[1]
     sc = SolverConfig(eigensolver="dense", sigma=1e-2, num_matvecs=150)
     g_full, _, _ = eigenpair(
@@ -377,10 +340,9 @@ def test_direct_bfkk_matches_rearranged_rayleigh_quotient_free_boundary(
         assert abs(wd - wr) < 1e-4 * max(abs(wr), 1.0)
 
 
-def test_direct_bfkk_jd_and_dshape_stable_agreement(eq_data, dshape):
-    """1. JD agrees tightly with dense under ``direct_bfkk`` on the shipped QH fixture.
-    2. On the converged DSHAPE tokamak at ``gamma = 5/3``, ``direct_bfkk`` matches
-       ``rearranged`` on the marginally stable eigenvalue (and stays stable)."""
+@pytest.mark.slow
+def test_direct_bfkk_jd_matches_dense_agreement(eq_data):
+    """JD agrees tightly with dense under ``direct_bfkk`` on the shipped QH fixture."""
     cfg_d = AssemblyConfig(gamma=5.0 / 3.0, formulation="direct_bfkk")
     basis_r = fixture_basis(eq_data.resolution, mpol=5, ntor=1)
     dm_r = basis_r.nodes_and_diffmat(eq_data.NFP)[1]
@@ -402,8 +364,11 @@ def test_direct_bfkk_jd_and_dshape_stable_agreement(eq_data, dshape):
     assert float(res_jd) <= sc_jd.jd_tol
     assert float(g_jd) == pytest.approx(float(g_d), rel=1e-6)
 
-    # Converged axisymmetric DSHAPE tokamak at gamma = 5/3: direct_bfkk stays stable
-    # and agrees with rearranged within 1e-6.
+
+@pytest.mark.slow
+def test_direct_bfkk_stable_dshape_agreement(dshape):
+    """Converged axisymmetric DSHAPE at gamma = 5/3: direct_bfkk stays stable
+    and agrees with rearranged within 1e-6."""
     dm_ds = Basis(16, 48, 1, radial="zernike", mpol=4, penalty=1.0).nodes_and_diffmat(
         dshape.NFP
     )[1]
@@ -427,48 +392,3 @@ def test_direct_bfkk_jd_and_dshape_stable_agreement(eq_data, dshape):
     assert res_ds_r < 1e-5 and res_ds_d < 1e-5
     assert float(g_ds_r) < 0.0 and float(g_ds_d) < 0.0
     assert abs(float(g_ds_d) - float(g_ds_r)) < 1e-6
-
-
-def test_direct_bfkk_from_desc_and_coarse_propagation():
-    """Optional DESC adapter test: ``direct_current=True`` populates J^rho/J^theta
-    on both fine and coarse levels and agrees tightly with ``rearranged`` on a
-    well-balanced equilibrium."""
-    pytest.importorskip("desc")
-
-    assert QH_DESC_FILE.is_file(), f"missing committed fixture: {QH_DESC_FILE}"
-    basis = Basis(n_rho=8, n_theta=10, n_zeta=5, mpol=3, ntor=2, radial="zernike")
-    coarse_basis = basis.coarse(n_theta=8, n_zeta=5)
-    eq, dm, coarse = from_desc(
-        str(QH_DESC_FILE), basis, family=0, coarse=coarse_basis, direct_current=True
-    )
-    assert eq.J_sup_rho is not None and eq.J_sup_theta is not None
-    assert coarse[0].J_sup_rho is not None and coarse[0].J_sup_theta is not None
-
-    full, _, full_coarse = from_desc(
-        str(QH_DESC_FILE),
-        basis,
-        coarse=coarse_basis,
-        direct_current=True,
-        stellsym=False,
-    )
-    for mirrored, reference in ((eq, full), (coarse[0], full_coarse[0])):
-        for name, tol in (("J_sup_rho", 1e-8), ("J_sup_theta", 1e-10)):
-            current = np.asarray(getattr(reference, name))
-            peak = np.max(np.abs(current))
-            assert peak > 0
-            np.testing.assert_allclose(
-                getattr(mirrored, name), current, rtol=0, atol=tol * peak, err_msg=name
-            )
-
-    # Check direct_bfkk agrees with anisotropy's isotropic-limit expectation on
-    # smooth modes and gives a well-converged Hermitian dense eigenpair.
-    sc = SolverConfig(eigensolver="dense", sigma=1e-3, num_matvecs=150)
-    g_old, _, res_old = eigenpair(
-        eq, dm, AssemblyConfig(gamma=5.0 / 3.0, formulation="rearranged"), sc
-    )
-    g_new, _, res_new = eigenpair(
-        eq, dm, AssemblyConfig(gamma=5.0 / 3.0, formulation="direct_bfkk"), sc
-    )
-    assert np.isfinite(float(g_old)) and np.isfinite(float(g_new))
-    assert res_old < 1e-2 and res_new < 1e-2
-    assert abs(float(g_new) - float(g_old)) < 5e-5

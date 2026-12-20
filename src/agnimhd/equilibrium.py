@@ -57,7 +57,9 @@ __all__ = ["EquilibriumData", "FORMAT_VERSION"]
 #: Bumped whenever a field is added, removed, or reinterpreted. ``load``
 #: refuses a file whose major version it does not know. Version 2 dropped
 #: ``Psi``; version 3 added the anisotropic-pressure fields; version 4 added
-#: ``phi_matrix``.
+#: ``phi_matrix``. The optional isotropic current pair uses the same two
+#: version 3 current fields with unchanged units and meaning. Older readers
+#: reject that combination because they require all anisotropic fields.
 FORMAT_VERSION = 4
 
 #: Node-resolved arrays every ``EquilibriumData`` must carry, each of shape
