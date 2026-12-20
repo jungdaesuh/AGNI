@@ -16,7 +16,7 @@ nothing else does. Other equilibrium codes fill an :class:`EquilibriumData`
 directly; see ``docs/interface.md``.
 """
 
-from .adapters import desc_from_eqdsk, from_desc
+from .adapters import desc_from_eqdsk, from_desc, from_vmec
 from .basis import Basis, DiffMat
 from .config import AssemblyConfig, SolverConfig
 from .equilibrium import FORMAT_VERSION, EquilibriumData
@@ -33,6 +33,7 @@ __all__ = [
     "desc_from_eqdsk",
     "eigenpair",
     "from_desc",
+    "from_vmec",
     "growth_rate",
     "growth_rate_and_grad",
     "load",

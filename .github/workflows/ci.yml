@@ -184,6 +184,7 @@ jobs:
       - name: Test
         run: >
           pytest tests/test_adapters.py tests/test_vacuum_energy.py
+          tests/test_vmec_adapter.py::test_netcdf4_hdf5_reader_matches_netcdf3
           tests/test_vacuum_integrals.py -v -m "not validation"
           --cov=agnimhd --cov-report=
           --splits 4 --group ${{ matrix.group }}

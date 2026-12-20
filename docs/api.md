@@ -3,7 +3,7 @@
 ```python
 from agnimhd import (
     EquilibriumData, Basis, DiffMat, AssemblyConfig, SolverConfig,
-    load, solve, from_desc, desc_from_eqdsk,
+    load, solve, from_desc, from_vmec, desc_from_eqdsk,
     growth_rate, eigenpair, growth_rate_and_grad, FORMAT_VERSION,
 )
 ```
@@ -81,6 +81,48 @@ are its numpy-only reader and boundary/profiles.
 the equilibrium needs a density profile. With a free-boundary basis the vacuum
 response is recomputed at every call, so it is in γ² and its derivative
 ([The objective](desc.md#the-objective) lists every option).
+
+## VMEC++ equilibria
+
+Use `from_vmec` to evaluate a stellarator-symmetric VMEC++ `wout` on a
+fixed-boundary PEST grid. The following example retains the three-dimensional
+equilibrium and uses toroidal family 1.
+
+```python
+from agnimhd import Basis, from_vmec
+from agnimhd.adapters import load_vmec_wout, vmec_diagnostics
+
+wout = load_vmec_wout("wout_case.nc")
+basis = Basis(16, 33, 9, mpol=8, ntor=3)
+eq, diffmat = from_vmec(wout, basis, family=1)
+checks = vmec_diagnostics(wout, basis)
+```
+
+Use `free_boundary=False` on both the fine and coarse bases. The adapter
+rejects a free-boundary basis because it cannot supply the vacuum response.
+Choose the family for your equilibrium. A single toroidal plane
+requires axisymmetry. For a two-level solve, pass `coarse=basis.coarse()`
+and unpack the additional coarse level. Use `direct_current=True` to retain
+the radial and poloidal components for `formulation="direct_bfkk"`. Supply
+mass density separately if needed. The file has no mass-density profile.
+
+The adapter assumes normalized toroidal flux `s`, uses `rho = sqrt(s)`, and
+sets `theta_PEST = signgs * (u + lambda)` for a right-handed chart. It
+computes the minor radius from the average cross-sectional area. It checks
+the full-grid current coefficients against the curl of the magnetic field,
+using the VMEC++ radial-grid convention. A different writer may use another
+convention. Disabling this check with `verify_writer_grid=False` leaves that
+convention unverified. Inspect `checks.ier_flag` (missing means
+`None`), force residuals and basis convergence separately. The reader
+warns on nonzero status and preserves the original pressure values.
+
+The `force_balance_outer_node_*` values refer to `checks.outer_node_rho`.
+A fixed-boundary basis can end inside the plasma. In contrast,
+`checks.edge_presf_pa` is the file pressure at `rho = 1`.
+
+NetCDF3 uses SciPy. For NetCDF4/HDF5 files install the `hdf5` extra or
+`netCDF4`. No DESC installation is required for this adapter. The returned
+arrays contain no vacuum response.
 
 ## Configuration
 

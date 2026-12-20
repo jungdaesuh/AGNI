@@ -7,6 +7,7 @@ connects to AGNI by filling the same arrays.
 | code | how |
 |---|---|
 | DESC | `agnimhd.from_desc(eq, basis)`, and the objective `AgniStability` for optimization ([DESC](#desc)) |
+| VMEC++ | `agnimhd.from_vmec(wout, basis)` for a [fixed boundary](api.md#vmec-equilibria) |
 | VMEX | `vmex --stability` in VMEX ([uwplasma/VMEX#851](https://github.com/uwplasma/VMEX/pull/851)) |
 | EFIT g-file (G-EQDSK) | `agnimhd.desc_from_eqdsk`, through DESC ([Tokamaks](tokamaks.md#from-an-efit-g-file)) |
 | any other code | the arrays listed below ([Other codes](#other-codes)) |

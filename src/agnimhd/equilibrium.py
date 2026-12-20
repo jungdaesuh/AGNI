@@ -5,12 +5,10 @@ and scalars -- nothing more. It is constructible from raw NumPy or JAX arrays
 with no equilibrium code present, and serializable to a file.
 
 ``agnimhd`` ships adapters for DESC (:mod:`agnimhd.adapters.desc`,
-``from_desc``) and for EFIT g-files (``desc_from_eqdsk``). Converting a VMEC
-``wout`` file, a GVEC state or any other code into an ``EquilibriumData`` is the
-consumer's job and lives in the consumer's repository. What this module owes
-them is a contract precise enough to implement against without reading the
-solver source; see ``docs/interface.md`` for the per-code checklist, and use
-``agnimhd validate <file>`` to check an adapter's output.
+``from_desc``), VMEC++ ``wout`` files (``from_vmec``) and EFIT g-files
+(``desc_from_eqdsk``). Other codes can implement the same interface using
+the checklist in ``docs/interface.md``. Use ``agnimhd validate <file>`` to
+check an adapter's output.
 
 Coordinates
 -----------
