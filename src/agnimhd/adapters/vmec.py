@@ -409,157 +409,97 @@ def _regularized_half_to_full_ds(arr_half, xm_nyq, ns):
 def _eval_mirrored_radial(
     arr, modes_m, rho_grid, grid_kind, parity_kind, rho_eval, *, zero_axis_m0=False
 ):
-    """Evaluate a radial mode table and its ``(d/drho, d^2/drho^2)`` at ``rho_eval``.
+    """Return each mode's value and first two rho derivatives at positive radii.
 
-    Parameters
-    ----------
-    arr : ndarray, shape (ns, mn)
-        Raw VMEC mode table (index 0 unused for ``grid_kind == "half"``).
-    modes_m : ndarray of int, shape (mn,)
-        Non-negative poloidal mode numbers ``m``.
-    rho_grid : ndarray
-        Positive radial grid nodes: ``rho_full`` (length ``ns``) for full grid,
-        ``rho_half`` (length ``ns - 1``) for half grid.
-    grid_kind : {"full", "half"}
-    parity_kind : {"regular", "inv_sqrt"}
-        ``"regular"`` mirrors ``f(-rho) = (-1)^m f(rho)`` with ``f(0) = 0`` for
-        ``m >= 1`` (smooth fields ``R, Z, lambda, g, |B|, B_u, B_v, currv``).
-        On the half grid, modes vanishing at the magnetic axis (``m >= 1``, and
-        ``m == 0`` when ``zero_axis_m0=True``) include the exact axis knot
-        ``(rho = 0, y = 0)`` so even ``m >= 2`` and ``B_u`` cannot retain a
-        spurious ``O(1)`` axis offset.
-        ``"inv_sqrt"`` captures near-axis polar scaling of radial-derivative
-        fields (``B_s, curru``) on the full grid:
+    Rows of the (ns, mn) table follow the radial grid. A full grid starts
+    at the axis. A half grid has ns - 1 positive radii and skips row zero.
 
-        - ``m == 1``: ``O(1 / rho)`` pole, mirroring ``rho * f(rho)`` evenly on
-          ``rho > 0`` and dividing by ``rho``;
-        - ``m in (0, 2)``: ``O(1)`` finite even limit, mirrored evenly on
-          ``rho > 0``;
-        - ``m >= 3``: ``O(rho^{m - 2}) -> 0``, mirrored with regular ``(-1)^m``
-          parity and ``f(0) = 0`` on ``rho_full``.
-    rho_eval : ndarray, shape (n_rho,)
-        Evaluation radii in ``[0, 1]`` for ``"regular"`` or strictly ``(0, 1]``
-        for ``"inv_sqrt"``.
-    zero_axis_m0 : bool, optional
-        If ``True`` (valid only for ``parity_kind="regular"``), also enforce
-        ``f(0) = 0`` on ``m == 0`` modes (used for ``bsubumnc`` since
-        ``e_u = dr/du = 0`` identically at the magnetic axis).
+    Regular modes have parity (-1)^m. Pin m > 0 to zero at the axis, even
+    on the half grid. For B_u the poloidal tangent vanishes there, so
+    zero_axis_m0 pins the constant mode too.
 
-    Returns
-    -------
-    val, d1, d2 : ndarray, shape (n_rho, mn)
-        Values, first and second derivatives with respect to ``rho``.
+    Full-grid B_s and curru use inv_sqrt scaling. Modes 0 and 2 stay finite,
+    mode 1 can have a 1/rho pole, and higher modes vanish as rho^(m - 2).
     """
     rho_eval = np.asarray(rho_eval, dtype=np.float64)
     modes_m = np.asarray(modes_m, dtype=np.int64)
     if np.any(modes_m < 0):
         raise ValueError("modes_m must be non-negative.")
-    odd = (modes_m % 2) == 1
-    n_r = rho_eval.size
-    n_mn = modes_m.size
+
+    def spline(x, y):
+        """Evaluate the mirrored table and its first two radial derivatives."""
+        cs = CubicSpline(x, y, axis=0, bc_type="not-a-knot")
+        return cs(rho_eval), cs(rho_eval, 1), cs(rho_eval, 2)
+
+    def even_spline(radii, values):
+        """Mirror positive samples evenly without imposing an axis value."""
+        x = np.concatenate([-radii[::-1], radii])
+        y = np.concatenate([values[::-1], values], axis=0)
+        return spline(x, y)
+
+    def regular_spline(radii, values, modes):
+        """Include the axis knot once and reflect each mode with parity (-1)^m."""
+        signs = np.where(modes % 2, -1.0, 1.0)
+        x = np.concatenate([-radii[:0:-1], radii])
+        y = np.concatenate([signs * values[:0:-1], values], axis=0)
+        axis = len(radii) - 1
+        y[axis, (modes > 0) | bool(zero_axis_m0)] = 0.0
+        return spline(x, y)
 
     if parity_kind == "regular":
-        signs = np.where(odd, -1.0, 1.0)[None, :]
-        zero_mask = np.ones(n_mn, dtype=bool) if zero_axis_m0 else (modes_m > 0)
         if grid_kind == "full":
-            r_mir = np.concatenate([-rho_grid[:0:-1], rho_grid])
-            y_pos = arr.copy()
-            # Axis regularity: m >= 1 (and m == 0 when zero_axis_m0) vanishes at
-            # rho = 0.
-            y_pos[0, zero_mask] = 0.0
-            y_mir = np.concatenate([signs * y_pos[:0:-1], y_pos], axis=0)
-            cs = CubicSpline(r_mir, y_mir, axis=0, bc_type="not-a-knot")
-            return cs(rho_eval), cs(rho_eval, 1), cs(rho_eval, 2)
-        if grid_kind == "half":
-            val = np.empty((n_r, n_mn), dtype=np.float64)
-            d1 = np.empty((n_r, n_mn), dtype=np.float64)
-            d2 = np.empty((n_r, n_mn), dtype=np.float64)
-            free_mask = ~zero_mask
-            if np.any(free_mask):
-                r_mir_free = np.concatenate([-rho_grid[::-1], rho_grid])
-                y_f = arr[1:, free_mask]
-                cs_f = CubicSpline(
-                    r_mir_free,
-                    np.concatenate([y_f[::-1], y_f], axis=0),
-                    axis=0,
-                    bc_type="not-a-knot",
-                )
-                val[:, free_mask] = cs_f(rho_eval)
-                d1[:, free_mask] = cs_f(rho_eval, 1)
-                d2[:, free_mask] = cs_f(rho_eval, 2)
-            if np.any(zero_mask):
-                r_mir_zero = np.concatenate(
-                    [-rho_grid[::-1], np.array([0.0]), rho_grid]
-                )
-                y_z = arr[1:, zero_mask]
-                signs_z = signs[:, zero_mask]
-                zeros_row = np.zeros((1, y_z.shape[1]), dtype=np.float64)
-                y_mir_z = np.concatenate([signs_z * y_z[::-1], zeros_row, y_z], axis=0)
-                cs_z = CubicSpline(r_mir_zero, y_mir_z, axis=0, bc_type="not-a-knot")
-                val[:, zero_mask] = cs_z(rho_eval)
-                d1[:, zero_mask] = cs_z(rho_eval, 1)
-                d2[:, zero_mask] = cs_z(rho_eval, 2)
-            return val, d1, d2
-        raise ValueError(f"grid_kind must be 'full' or 'half', got {grid_kind!r}.")
-
-    if parity_kind == "inv_sqrt":
+            return regular_spline(rho_grid, arr, modes_m)
+        if grid_kind != "half":
+            raise ValueError(f"grid_kind must be 'full' or 'half', got {grid_kind!r}.")
+    elif parity_kind == "inv_sqrt":
         if zero_axis_m0:
             raise ValueError(
                 "zero_axis_m0=True is only defined for parity_kind='regular'."
             )
         if grid_kind != "full":
             raise ValueError("parity_kind='inv_sqrt' is only defined on the full grid.")
-        val = np.empty((n_r, n_mn), dtype=np.float64)
-        d1 = np.empty((n_r, n_mn), dtype=np.float64)
-        d2 = np.empty((n_r, n_mn), dtype=np.float64)
+    else:
+        raise ValueError(f"unknown parity_kind {parity_kind!r}.")
 
-        m02 = (modes_m == 0) | (modes_m == 2)
-        m1 = modes_m == 1
-        m_hi = modes_m >= 3
-
-        # Drop s = 0 where VMEC++ stores a linear-in-s extrapolation for O(1)
-        # and 1/rho modes.
-        r_pos = rho_grid[1:]
-        r_mir_pos = np.concatenate([-r_pos[::-1], r_pos])
-        if np.any(m02):
-            ye = arr[1:, m02]
-            cs_e = CubicSpline(
-                r_mir_pos,
-                np.concatenate([ye[::-1], ye], axis=0),
-                axis=0,
-                bc_type="not-a-knot",
+    val = np.empty((rho_eval.size, modes_m.size), dtype=np.float64)
+    d1 = np.empty_like(val)
+    d2 = np.empty_like(val)
+    if grid_kind == "half":
+        # Insert an axis knot only for the modes that must vanish there.
+        pinned = (modes_m > 0) | bool(zero_axis_m0)
+        free = ~pinned
+        if np.any(free):
+            val[:, free], d1[:, free], d2[:, free] = even_spline(
+                rho_grid, arr[1:, free]
             )
-            val[:, m02] = cs_e(rho_eval)
-            d1[:, m02] = cs_e(rho_eval, 1)
-            d2[:, m02] = cs_e(rho_eval, 2)
-        if np.any(m1):
-            yo = arr[1:, m1] * r_pos[:, None]
-            cs_o = CubicSpline(
-                r_mir_pos,
-                np.concatenate([yo[::-1], yo], axis=0),
-                axis=0,
-                bc_type="not-a-knot",
+        if np.any(pinned):
+            radii = np.concatenate([[0.0], rho_grid])
+            val[:, pinned], d1[:, pinned], d2[:, pinned] = regular_spline(
+                radii, arr[:, pinned], modes_m[pinned]
             )
-            g0 = cs_o(rho_eval)
-            g1 = cs_o(rho_eval, 1)
-            g2 = cs_o(rho_eval, 2)
-            r = rho_eval[:, None]
-            val[:, m1] = g0 / r
-            d1[:, m1] = (g1 * r - g0) / (r**2)
-            d2[:, m1] = (g2 * (r**2) - 2.0 * g1 * r + 2.0 * g0) / (r**3)
-        if np.any(m_hi):
-            signs_hi = np.where(odd[m_hi], -1.0, 1.0)[None, :]
-            r_mir_full = np.concatenate([-rho_grid[:0:-1], rho_grid])
-            y_pos = arr[:, m_hi].copy()
-            y_pos[0, :] = 0.0
-            y_mir = np.concatenate([signs_hi * y_pos[:0:-1], y_pos], axis=0)
-            cs_hi = CubicSpline(r_mir_full, y_mir, axis=0, bc_type="not-a-knot")
-            val[:, m_hi] = cs_hi(rho_eval)
-            d1[:, m_hi] = cs_hi(rho_eval, 1)
-            d2[:, m_hi] = cs_hi(rho_eval, 2)
         return val, d1, d2
 
-    raise ValueError(f"unknown parity_kind {parity_kind!r}.")
+    # Modes 0, 1 and 2 use positive samples, skipping VMEC++ axis extrapolation.
+    positive = rho_grid[1:]
+    finite = (modes_m == 0) | (modes_m == 2)
+    pole = modes_m == 1
+    higher = modes_m >= 3
+    if np.any(finite):
+        val[:, finite], d1[:, finite], d2[:, finite] = even_spline(
+            positive, arr[1:, finite]
+        )
+    if np.any(pole):
+        # Interpolate g = rho * f, then differentiate f = g / rho.
+        g0, g1, g2 = even_spline(positive, arr[1:, pole] * positive[:, None])
+        r = rho_eval[:, None]
+        val[:, pole] = g0 / r
+        d1[:, pole] = (g1 * r - g0) / (r**2)
+        d2[:, pole] = (g2 * (r**2) - 2.0 * g1 * r + 2.0 * g0) / (r**3)
+    if np.any(higher):
+        val[:, higher], d1[:, higher], d2[:, higher] = regular_spline(
+            rho_grid, arr[:, higher], modes_m[higher]
+        )
+    return val, d1, d2
 
 
 def _check_writer_grid(
@@ -736,18 +676,48 @@ def _pack_toroidal_coeffs(coeff_rmn, xm, xn, parity, phi_1d):
     return ac, a_s, ap_c, ap_s, app_c, app_s
 
 
-def _eval_packed_m_trig(ac, a_s, cmu, smu, ms):
-    """Evaluate ``(f, f_u, f_uu)`` reusing precomputed ``cos(m u), sin(m u)``."""
-    m1 = ms[None, :, None]
-    m2 = (ms**2)[None, :, None]
-    f = np.einsum("rmz,rtzm->rtz", ac, cmu) + np.einsum("rmz,rtzm->rtz", a_s, smu)
-    fu = np.einsum("rmz,rtzm->rtz", -ac * m1, smu) + np.einsum(
-        "rmz,rtzm->rtz", a_s * m1, cmu
-    )
-    fuu = np.einsum("rmz,rtzm->rtz", -ac * m2, cmu) + np.einsum(
-        "rmz,rtzm->rtz", -a_s * m2, smu
-    )
-    return f, fu, fuu
+class _FourierGrid:
+    """Reuse the poloidal basis for all fields on one VMEC mode grid."""
+
+    def __init__(self, xm, xn, u, phi):
+        """Tabulate the poloidal harmonics at the solved VMEC angles."""
+        self.xm, self.xn, self.phi = xm, xn, phi
+        modes = np.arange(int(np.max(xm)) + 1, dtype=np.float64)
+        mu = u[..., None] * modes
+        self.cos_mu, self.sin_mu = np.cos(mu), np.sin(mu)
+        self.m = modes[None, :, None]
+
+    def pack(self, coeffs, parity="cos"):
+        """Return cosine/sine pairs for the field and its first two phi derivatives."""
+        c, s, cp, sp, cpp, spp = _pack_toroidal_coeffs(
+            coeffs, self.xm, self.xn, parity, self.phi
+        )
+        return (c, s), (cp, sp), (cpp, spp)
+
+    def value(self, pair):
+        """Evaluate a packed series at the solved poloidal angles."""
+        c, s = pair
+        return np.einsum("rmz,rtzm->rtz", c, self.cos_mu) + np.einsum(
+            "rmz,rtzm->rtz", s, self.sin_mu
+        )
+
+    def du(self, pair):
+        """Differentiate a packed series with respect to u at fixed rho and phi."""
+        c, s = pair
+        return np.einsum("rmz,rtzm->rtz", -c * self.m, self.sin_mu) + np.einsum(
+            "rmz,rtzm->rtz", s * self.m, self.cos_mu
+        )
+
+    def duu(self, pair):
+        """Evaluate the second poloidal derivative."""
+        c, s = pair
+        m2 = self.m**2
+        return self.value((-c * m2, -s * m2))
+
+    def cosine_field(self, coeffs):
+        """Return the value of a cosine series on this grid."""
+        field, _, _ = self.pack(coeffs)
+        return self.value(field)
 
 
 def _compute_area_minor_radius(rmnc, zmns, xm, xn, nfp, rho_full):
@@ -918,58 +888,38 @@ def load_vmec_wout(
             "Toroidal mode index exceeds the VMEC mode table.",
         )
 
-    def _load_1d(key):
+    def load_array(key, ncols=None):
+        """Check a radial profile or a table of Fourier coefficients."""
         if key not in raw:
             return None
-        arr = _freeze(raw[key], dtype=np.float64)
-        errorif(
-            arr.shape != (ns,),
-            ValueError,
-            f"{key} must have shape ({ns},), got {arr.shape}.",
-        )
-        errorif(
-            not np.all(np.isfinite(arr)),
-            ValueError,
-            f"{key} contains non-finite entries.",
-        )
+        arr = _freeze(raw[key])
+        shape = (ns,) if ncols is None else (ns, ncols)
+        if arr.shape != shape:
+            raise ValueError(f"{key} must have shape {shape}, got {arr.shape}.")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"{key} contains non-finite entries.")
         return arr
 
-    def _load_2d(key, ncols):
-        if key not in raw:
-            return None
-        arr = _freeze(raw[key], dtype=np.float64)
-        errorif(
-            arr.shape != (ns, ncols),
-            ValueError,
-            f"{key} must have shape ({ns}, {ncols}), got {arr.shape}.",
-        )
-        errorif(
-            not np.all(np.isfinite(arr)),
-            ValueError,
-            f"{key} contains non-finite entries.",
-        )
-        return arr
+    phi = load_array("phi")
+    iotaf = load_array("iotaf")
+    iotas = load_array("iotas")
+    presf = load_array("presf")
+    pres = load_array("pres")
 
-    phi = _load_1d("phi")
-    iotaf = _load_1d("iotaf")
-    iotas = _load_1d("iotas")
-    presf = _load_1d("presf")
-    pres = _load_1d("pres")
+    rmnc = load_array("rmnc", mnmax)
+    zmns = load_array("zmns", mnmax)
+    lmns = load_array("lmns", mnmax)
+    lmns_full = load_array("lmns_full", mnmax)
 
-    rmnc = _load_2d("rmnc", mnmax)
-    zmns = _load_2d("zmns", mnmax)
-    lmns = _load_2d("lmns", mnmax)
-    lmns_full = _load_2d("lmns_full", mnmax)
-
-    gmnc = _load_2d("gmnc", mnmax_nyq)
-    bmnc = _load_2d("bmnc", mnmax_nyq)
-    bsubumnc = _load_2d("bsubumnc", mnmax_nyq)
-    bsubvmnc = _load_2d("bsubvmnc", mnmax_nyq)
-    bsubsmns = _load_2d("bsubsmns", mnmax_nyq)
-    bsupumnc = _load_2d("bsupumnc", mnmax_nyq)
-    bsupvmnc = _load_2d("bsupvmnc", mnmax_nyq)
-    currumnc = _load_2d("currumnc", mnmax_nyq)
-    currvmnc = _load_2d("currvmnc", mnmax_nyq)
+    gmnc = load_array("gmnc", mnmax_nyq)
+    bmnc = load_array("bmnc", mnmax_nyq)
+    bsubumnc = load_array("bsubumnc", mnmax_nyq)
+    bsubvmnc = load_array("bsubvmnc", mnmax_nyq)
+    bsubsmns = load_array("bsubsmns", mnmax_nyq)
+    bsupumnc = load_array("bsupumnc", mnmax_nyq)
+    bsupvmnc = load_array("bsupvmnc", mnmax_nyq)
+    currumnc = load_array("currumnc", mnmax_nyq)
+    currvmnc = load_array("currvmnc", mnmax_nyq)
 
     h = 1.0 / (ns - 1)
     s_full = _freeze(np.linspace(0.0, 1.0, ns))
@@ -1044,7 +994,8 @@ def load_vmec_wout(
         tol=tol,
     )
 
-    def _opt_float(key):
+    def optional_float(key):
+        """Return a finite optional scalar, or None when unavailable."""
         if key not in raw:
             return None
         val = float(np.asarray(raw[key]).reshape(-1)[0])
@@ -1088,10 +1039,10 @@ def load_vmec_wout(
         iotas=iotas,
         presf=presf,
         pres=pres,
-        ctor=_opt_float("ctor"),
-        aminor_p=_opt_float("Aminor_p"),
-        rmajor_p=_opt_float("Rmajor_p"),
-        volume_p=_opt_float("volume_p"),
+        ctor=optional_float("ctor"),
+        aminor_p=optional_float("Aminor_p"),
+        rmajor_p=optional_float("Rmajor_p"),
+        volume_p=optional_float("volume_p"),
         xm=xm,
         xn=xn,
         xm_nyq=xm_nyq,
@@ -1136,7 +1087,8 @@ def _solve_pest_u(lam_ac, lam_as, lam_bound_r, theta_pest, signgs):
     hi = target + bound
     u = target.copy()
 
-    def _eval_fg(u_arr):
+    def residual_and_slope(u_arr):
+        """Return the PEST residual and its derivative with respect to u."""
         mu = u_arr[..., None] * ms
         cmu = np.cos(mu)
         smu = np.sin(mu)
@@ -1149,21 +1101,17 @@ def _solve_pest_u(lam_ac, lam_as, lam_bound_r, theta_pest, signgs):
         return u_arr + lam - target, 1.0 + lam_u
 
     # Verify strict bracket endpoints before iterating.
-    g_lo, _ = _eval_fg(lo)
-    g_hi, _ = _eval_fg(hi)
+    g_lo, _ = residual_and_slope(lo)
+    g_hi, _ = residual_and_slope(hi)
     errorif(
         bool(np.any(g_lo > 0.0)) or bool(np.any(g_hi < 0.0)),
         ValueError,
         "failed to bracket PEST angle root u + lambda = signgs * theta_PEST.",
     )
 
-    max_res = float("inf")
-    min_d = float("inf")
     for _ in range(_NEWTON_MAX_ITER):
-        g, d = _eval_fg(u)
-        max_res = float(np.max(np.abs(g)))
-        min_d = float(np.min(d))
-        if max_res <= 1e-14:
+        g, d = residual_and_slope(u)
+        if np.max(np.abs(g)) <= 1e-14:
             break
         lo = np.where(g < 0.0, u, lo)
         hi = np.where(g > 0.0, u, hi)
@@ -1172,7 +1120,7 @@ def _solve_pest_u(lam_ac, lam_as, lam_bound_r, theta_pest, signgs):
         use_newton = (d > 0.0) & (cand > lo) & (cand < hi)
         u = np.where(use_newton, cand, 0.5 * (lo + hi))
 
-    g_final, d_final = _eval_fg(u)
+    g_final, d_final = residual_and_slope(u)
     max_res = float(np.max(np.abs(g_final)))
     min_d = float(np.min(d_final))
     errorif(
@@ -1251,6 +1199,12 @@ def _check_chart_margin_surfaces(lam_c, xm, xn):
     return minimum
 
 
+def _relative_l2(values, reference):
+    """Measure the L2 discrepancy relative to the reference norm."""
+    scale = max(float(np.linalg.norm(reference)), 1e-300)
+    return float(np.linalg.norm(values - reference) / scale)
+
+
 def _evaluate_interior(
     wout, rho_n, theta_n, phi_n, *, direct_current=False, compute_diagnostics=True
 ):
@@ -1301,49 +1255,34 @@ def _evaluate_interior(
     )
     min_chart_d = min(chart_margin_grid, min_d_nodes)
 
-    # Precompute cos(m u), sin(m u) for the geometry/lambda mode spectrum.
-    m_max = int(np.max(wout.xm))
-    ms = np.arange(m_max + 1, dtype=np.float64)
-    mu = u_rtz[..., None] * ms
-    cmu, smu = np.cos(mu), np.sin(mu)
+    # Evaluate only the partial derivatives needed by the PEST chain rule.
+    geom = _FourierGrid(wout.xm, wout.xn, u_rtz, phi_n)
+    lam = lam_ac, lam_as
+    lam_phi = lamp_ac, lamp_as
+    lam_rho, _, _ = geom.pack(l_r0, "sin")
+    lam_u, lam_uu = geom.du(lam), geom.duu(lam)
+    lam_p0, lam_up0 = geom.value(lam_phi), geom.du(lam_phi)
+    lam_p0p0 = geom.value((lampp_ac, lampp_as))
+    lam_r0, lam_r0u = geom.value(lam_rho), geom.du(lam_rho)
 
-    # Lambda and its VMEC (rho0, u, phi0) derivatives up to 2nd order.
-    _, lam_u, lam_uu = _eval_packed_m_trig(lam_ac, lam_as, cmu, smu, ms)
-    lam_p0, lam_up0, _ = _eval_packed_m_trig(lamp_ac, lamp_as, cmu, smu, ms)
-    lam_p0p0, _, _ = _eval_packed_m_trig(lampp_ac, lampp_as, cmu, smu, ms)
-    lr0_ac, lr0_as, *_ = _pack_toroidal_coeffs(l_r0, wout.xm, wout.xn, "sin", phi_n)
-    lam_r0, lam_r0u, _ = _eval_packed_m_trig(lr0_ac, lr0_as, cmu, smu, ms)
+    # Subscripts r0 and p0 denote derivatives at fixed VMEC angle u.
+    r, r_phi, r_phi_phi = geom.pack(r_c)
+    r_rho, r_rho_phi, _ = geom.pack(r_r0)
+    r_rho_rho, _, _ = geom.pack(r_rr0)
+    R, R_u, R_uu = geom.value(r), geom.du(r), geom.duu(r)
+    R_p0, R_up0 = geom.value(r_phi), geom.du(r_phi)
+    R_r0, R_r0u = geom.value(r_rho), geom.du(r_rho)
+    R_p0p0 = geom.value(r_phi_phi)
+    R_r0p0, R_r0r0 = geom.value(r_rho_phi), geom.value(r_rho_rho)
 
-    # R, Z and their VMEC (rho0, u, phi0) derivatives up to 2nd order.
-    r_ac, r_as, rp_ac, rp_as, rpp_ac, rpp_as = _pack_toroidal_coeffs(
-        r_c, wout.xm, wout.xn, "cos", phi_n
-    )
-    rr0_ac, rr0_as, rr0p_ac, rr0p_as, *_ = _pack_toroidal_coeffs(
-        r_r0, wout.xm, wout.xn, "cos", phi_n
-    )
-    rrr0_ac, rrr0_as, *_ = _pack_toroidal_coeffs(r_rr0, wout.xm, wout.xn, "cos", phi_n)
-
-    z_ac, z_as, zp_ac, zp_as, zpp_ac, zpp_as = _pack_toroidal_coeffs(
-        z_c, wout.xm, wout.xn, "sin", phi_n
-    )
-    zr0_ac, zr0_as, zr0p_ac, zr0p_as, *_ = _pack_toroidal_coeffs(
-        z_r0, wout.xm, wout.xn, "sin", phi_n
-    )
-    zrr0_ac, zrr0_as, *_ = _pack_toroidal_coeffs(z_rr0, wout.xm, wout.xn, "sin", phi_n)
-
-    R, R_u, R_uu = _eval_packed_m_trig(r_ac, r_as, cmu, smu, ms)
-    R_p0, R_up0, _ = _eval_packed_m_trig(rp_ac, rp_as, cmu, smu, ms)
-    R_p0p0, _, _ = _eval_packed_m_trig(rpp_ac, rpp_as, cmu, smu, ms)
-    R_r0, R_r0u, _ = _eval_packed_m_trig(rr0_ac, rr0_as, cmu, smu, ms)
-    R_r0p0, _, _ = _eval_packed_m_trig(rr0p_ac, rr0p_as, cmu, smu, ms)
-    R_r0r0, _, _ = _eval_packed_m_trig(rrr0_ac, rrr0_as, cmu, smu, ms)
-
-    Z, Z_u, Z_uu = _eval_packed_m_trig(z_ac, z_as, cmu, smu, ms)
-    Z_p0, Z_up0, _ = _eval_packed_m_trig(zp_ac, zp_as, cmu, smu, ms)
-    Z_p0p0, _, _ = _eval_packed_m_trig(zpp_ac, zpp_as, cmu, smu, ms)
-    Z_r0, Z_r0u, _ = _eval_packed_m_trig(zr0_ac, zr0_as, cmu, smu, ms)
-    Z_r0p0, _, _ = _eval_packed_m_trig(zr0p_ac, zr0p_as, cmu, smu, ms)
-    Z_r0r0, _, _ = _eval_packed_m_trig(zrr0_ac, zrr0_as, cmu, smu, ms)
+    z, z_phi, z_phi_phi = geom.pack(z_c, "sin")
+    z_rho, z_rho_phi, _ = geom.pack(z_r0, "sin")
+    z_rho_rho, _, _ = geom.pack(z_rr0, "sin")
+    Z_u, Z_uu = geom.du(z), geom.duu(z)
+    Z_p0, Z_up0 = geom.value(z_phi), geom.du(z_phi)
+    Z_r0, Z_r0u = geom.value(z_rho), geom.du(z_rho)
+    Z_p0p0 = geom.value(z_phi_phi)
+    Z_r0p0, Z_r0r0 = geom.value(z_rho_phi), geom.value(z_rho_rho)
 
     # 3. Implicit PEST derivatives of u(rho, v, phi) and covariant PEST basis e_a.
     D = 1.0 + lam_u
@@ -1416,21 +1355,20 @@ def _evaluate_interior(
     g_sup_rr = w_R**2 + w_P**2 + w_Z**2
 
     # 4. 1-D profiles on the PEST nodes.
+    def on_grid(profile):
+        """Broadcast a radial profile over both angular coordinates."""
+        return np.broadcast_to(profile[:, None, None], (n_rho, n_theta, n_zeta))
+
     phi_edge = float(wout.phi[-1])
-    rho_3d = np.broadcast_to(rho_eval[:, None, None], (n_rho, n_theta, n_zeta))
+    rho_3d = on_grid(rho_eval)
     psi_r = rho_3d * (phi_edge / np.pi)
-    psi_rr = np.full((n_rho, n_theta, n_zeta), phi_edge / np.pi, dtype=np.float64)
+    psi_rr = np.full(rho_3d.shape, phi_edge / np.pi, dtype=np.float64)
 
     cs_iota = CubicSpline(wout.s_full, wout.iotaf, bc_type="not-a-knot")
     cs_pres = CubicSpline(wout.s_full, wout.presf, bc_type="not-a-knot")
-    iota_1d = sigma * cs_iota(s_eval)
-    p_1d = cs_pres(s_eval)
-    dp_ds_1d = cs_pres(s_eval, 1)
-    p_r_1d = 2.0 * rho_eval * dp_ds_1d
-
-    iota = np.broadcast_to(iota_1d[:, None, None], (n_rho, n_theta, n_zeta))
-    p = np.broadcast_to(p_1d[:, None, None], (n_rho, n_theta, n_zeta))
-    p_r = np.broadcast_to(p_r_1d[:, None, None], (n_rho, n_theta, n_zeta))
+    iota = on_grid(sigma * cs_iota(s_eval))
+    p = on_grid(cs_pres(s_eval))
+    p_r = on_grid(2.0 * rho_eval * cs_pres(s_eval, 1))
 
     # 5. Magnetic field B in PEST coordinates and (B . grad) grad(rho) in RPZ.
     B_sup_p = psi_r / sqrtg
@@ -1467,85 +1405,53 @@ def _evaluate_interior(
     # g_vmec = g_rho_u_p / (2 * rho).
     g_vmec = g_rho_u_p / (2.0 * rho_3d)
 
-    m_max_nyq = int(np.max(wout.xm_nyq))
-    ms_nyq = np.arange(m_max_nyq + 1, dtype=np.float64)
-    mu_nyq = u_rtz[..., None] * ms_nyq
-    cmu_n, smu_n = np.cos(mu_nyq), np.sin(mu_nyq)
+    nyquist = _FourierGrid(wout.xm_nyq, wout.xn_nyq, u_rtz, phi_n)
 
-    # B_u = B . e_u vanishes identically at rho = 0 for all m (including m = 0,
-    # since e_u = dr/du = 0).
-    bu_c, bu_r0, _ = _eval_mirrored_radial(
-        wout.bsubumnc,
-        wout.xm_nyq,
-        wout.rho_half,
-        "half",
-        "regular",
-        rho_eval,
-        zero_axis_m0=True,
-    )
-    bv_c, bv_r0, _ = _eval_mirrored_radial(
-        wout.bsubvmnc, wout.xm_nyq, wout.rho_half, "half", "regular", rho_eval
-    )
-    bu_ac, bu_as, bup_ac, bup_as, *_ = _pack_toroidal_coeffs(
-        bu_c, wout.xm_nyq, wout.xn_nyq, "cos", phi_n
-    )
-    bv_ac, bv_as, *_ = _pack_toroidal_coeffs(
-        bv_c, wout.xm_nyq, wout.xn_nyq, "cos", phi_n
-    )
-    _, bv_u, _ = _eval_packed_m_trig(bv_ac, bv_as, cmu_n, smu_n, ms_nyq)
-    bu_p0, _, _ = _eval_packed_m_trig(bup_ac, bup_as, cmu_n, smu_n, ms_nyq)
+    def half_grid(table, *, zero_axis_m0=False):
+        """Interpolate a smooth Nyquist field and its radial derivatives."""
+        return _eval_mirrored_radial(
+            table,
+            wout.xm_nyq,
+            wout.rho_half,
+            "half",
+            "regular",
+            rho_eval,
+            zero_axis_m0=zero_axis_m0,
+        )
 
-    # J^s = (dB_phi/du - dB_u/dphi) / (mu_0 * g_vmec) — explicit radial current.
-    currs = (bv_u - bu_p0) / _VMEC_MU_0
+    def full_grid(table, parity):
+        """Interpolate a Nyquist field with its specified near-axis scaling."""
+        values, _, _ = _eval_mirrored_radial(
+            table, wout.xm_nyq, wout.rho_full, "full", parity, rho_eval
+        )
+        return values
 
+    # B_u vanishes on axis even at m=0 because the poloidal tangent is zero.
+    bu_c, bu_r0, _ = half_grid(wout.bsubumnc, zero_axis_m0=True)
+    bv_c, bv_r0, _ = half_grid(wout.bsubvmnc)
+    _, bu_phi, _ = nyquist.pack(bu_c)
+    bv, _, _ = nyquist.pack(bv_c)
+
+    # Store g_vmec * J so the curl uses ordinary coordinate derivatives.
+    currs = (nyquist.du(bv) - nyquist.value(bu_phi)) / _VMEC_MU_0
     has_supplied_curr = wout.currumnc is not None and wout.currvmnc is not None
-    need_rec = compute_diagnostics or not has_supplied_curr
-    if need_rec:
-        bs_c, _, _ = _eval_mirrored_radial(
-            wout.bsubsmns, wout.xm_nyq, wout.rho_full, "full", "inv_sqrt", rho_eval
-        )
-        bs_ac, bs_as, bsp_ac, bsp_as, *_ = _pack_toroidal_coeffs(
-            bs_c, wout.xm_nyq, wout.xn_nyq, "sin", phi_n
-        )
-        bu_s_ac, bu_s_as, *_ = _pack_toroidal_coeffs(
-            bu_r0 / (2.0 * rho_eval[:, None]), wout.xm_nyq, wout.xn_nyq, "cos", phi_n
-        )
-        bv_s_ac, bv_s_as, *_ = _pack_toroidal_coeffs(
-            bv_r0 / (2.0 * rho_eval[:, None]), wout.xm_nyq, wout.xn_nyq, "cos", phi_n
-        )
-        _, bs_u, _ = _eval_packed_m_trig(bs_ac, bs_as, cmu_n, smu_n, ms_nyq)
-        bs_p0, _, _ = _eval_packed_m_trig(bsp_ac, bsp_as, cmu_n, smu_n, ms_nyq)
-        bu_s, _, _ = _eval_packed_m_trig(bu_s_ac, bu_s_as, cmu_n, smu_n, ms_nyq)
-        bv_s, _, _ = _eval_packed_m_trig(bv_s_ac, bv_s_as, cmu_n, smu_n, ms_nyq)
-        curru_rec = (bs_p0 - bv_s) / _VMEC_MU_0
-        currv_rec = (bu_s - bs_u) / _VMEC_MU_0
-    else:
-        curru_rec = None
-        currv_rec = None
+    if compute_diagnostics or not has_supplied_curr:
+        bs, bs_phi, _ = nyquist.pack(full_grid(wout.bsubsmns, "inv_sqrt"), "sin")
+        ds_drho = 2.0 * rho_eval[:, None]
+        bu_s = nyquist.cosine_field(bu_r0 / ds_drho)
+        bv_s = nyquist.cosine_field(bv_r0 / ds_drho)
+        curru_rec = (nyquist.value(bs_phi) - bv_s) / _VMEC_MU_0
+        currv_rec = (bu_s - nyquist.du(bs)) / _VMEC_MU_0
 
     if has_supplied_curr:
-        # curru = g_vmec * J^u has 1/rho scaling at m = 1, O(1) at m in (0, 2),
-        # and O(rho^{m - 2}) -> 0 for m >= 3; currv = g_vmec * J^phi is smooth on axis.
-        cu_sup_c, _, _ = _eval_mirrored_radial(
-            wout.currumnc, wout.xm_nyq, wout.rho_full, "full", "inv_sqrt", rho_eval
-        )
-        cv_sup_c, _, _ = _eval_mirrored_radial(
-            wout.currvmnc, wout.xm_nyq, wout.rho_full, "full", "regular", rho_eval
-        )
-        cu_ac, cu_as, *_ = _pack_toroidal_coeffs(
-            cu_sup_c, wout.xm_nyq, wout.xn_nyq, "cos", phi_n
-        )
-        cv_ac, cv_as, *_ = _pack_toroidal_coeffs(
-            cv_sup_c, wout.xm_nyq, wout.xn_nyq, "cos", phi_n
-        )
-        curru_sup, _, _ = _eval_packed_m_trig(cu_ac, cu_as, cmu_n, smu_n, ms_nyq)
-        currv_sup, _, _ = _eval_packed_m_trig(cv_ac, cv_as, cmu_n, smu_n, ms_nyq)
+        # Only the poloidal component can have a 1/rho pole at m=1.
+        curru_sup = nyquist.cosine_field(full_grid(wout.currumnc, "inv_sqrt"))
+        currv_sup = nyquist.cosine_field(full_grid(wout.currvmnc, "regular"))
     else:
         curru_sup, currv_sup = curru_rec, currv_rec
 
-    def _to_pest_current(c_s, c_u, c_v):
-        # Transform from signed-Jacobian VMEC (currs, curru, currv) = g_vmec * J^vmec
-        # into right-handed PEST (J^rho, J^theta_PEST, J^zeta).
+    def to_pest_current(c_s, c_u, c_v):
+        """Convert g_vmec * J^vmec to right-handed PEST current components."""
         j_s = c_s / g_vmec
         j_u = c_u / g_vmec
         j_p = c_v / g_vmec
@@ -1553,17 +1459,19 @@ def _evaluate_interior(
         j_v = sigma * ((lam_r0 / (2.0 * rho_3d)) * j_s + D * j_u + lam_p0 * j_p)
         return j_rho, j_v, j_p
 
-    J_sup_rho, J_sup_theta, J_sup_zeta = _to_pest_current(currs, curru_sup, currv_sup)
+    J_sup_rho, J_sup_theta, J_sup_zeta = to_pest_current(currs, curru_sup, currv_sup)
 
     e_r = np.stack([R_r, np.zeros_like(R), Z_r], axis=-1)
     e_v = np.stack([R_v, np.zeros_like(R), Z_v], axis=-1)
     e_p = np.stack([R_p, R, Z_p], axis=-1)
 
-    J_vec = (
-        J_sup_rho[..., None] * e_r
-        + J_sup_theta[..., None] * e_v
-        + J_sup_zeta[..., None] * e_p
-    )
+    def current_vector(j_rho, j_theta, j_zeta):
+        """Express the contravariant current in the cylindrical basis."""
+        return (
+            j_rho[..., None] * e_r + j_theta[..., None] * e_v + j_zeta[..., None] * e_p
+        )
+
+    J_vec = current_vector(J_sup_rho, J_sup_theta, J_sup_zeta)
     abs_J = np.linalg.norm(J_vec, axis=-1)
     j_cross_grad_rho = np.cross(J_vec, grad_rho)
 
@@ -1607,77 +1515,47 @@ def _evaluate_interior(
 
     # 7. Independent diagnostics: force balance, |J|^2 consistency, |B| vs bmnc,
     # g vs gmnc, I_p.
-    J_rec_rho, J_rec_theta, J_rec_zeta = _to_pest_current(currs, curru_rec, currv_rec)
-    J_rec_vec = (
-        J_rec_rho[..., None] * e_r
-        + J_rec_theta[..., None] * e_v
-        + J_rec_zeta[..., None] * e_p
-    )
+    J_rec_vec = current_vector(*to_pest_current(currs, curru_rec, currv_rec))
     B_vec = B_sup_v[..., None] * e_v + B_sup_p[..., None] * e_p
     B_mod = np.linalg.norm(B_vec, axis=-1)
 
-    bm_c, _, _ = _eval_mirrored_radial(
-        wout.bmnc, wout.xm_nyq, wout.rho_half, "half", "regular", rho_eval
-    )
-    gm_c, _, _ = _eval_mirrored_radial(
-        wout.gmnc, wout.xm_nyq, wout.rho_half, "half", "regular", rho_eval
-    )
-    bm_ac, bm_as, *_ = _pack_toroidal_coeffs(
-        bm_c, wout.xm_nyq, wout.xn_nyq, "cos", phi_n
-    )
-    gm_ac, gm_as, *_ = _pack_toroidal_coeffs(
-        gm_c, wout.xm_nyq, wout.xn_nyq, "cos", phi_n
-    )
-    b_wout, _, _ = _eval_packed_m_trig(bm_ac, bm_as, cmu_n, smu_n, ms_nyq)
-    g_wout, _, _ = _eval_packed_m_trig(gm_ac, gm_as, cmu_n, smu_n, ms_nyq)
-
-    b_rel_l2 = float(
-        np.linalg.norm(B_mod - b_wout) / max(float(np.linalg.norm(b_wout)), 1e-300)
-    )
-    g_rel_l2 = float(
-        np.linalg.norm(g_vmec - g_wout) / max(float(np.linalg.norm(g_wout)), 1e-300)
-    )
+    b_wout = nyquist.cosine_field(half_grid(wout.bmnc)[0])
+    g_wout = nyquist.cosine_field(half_grid(wout.gmnc)[0])
+    b_rel_l2 = _relative_l2(B_mod, b_wout)
+    g_rel_l2 = _relative_l2(g_vmec, g_wout)
 
     jxb = np.cross(J_vec, B_vec)
     grad_p = p_r[..., None] * grad_rho
     fb_res = jxb - grad_p
     fb_norm = np.linalg.norm(fb_res, axis=-1)
-    gp_norm = np.linalg.norm(grad_p, axis=-1)
-    jxb_norm = np.linalg.norm(jxb, axis=-1)
 
-    int_sl = slice(1, -1) if n_rho >= 3 else slice(0, n_rho)
-    fb_int_scale = max(
-        float(np.linalg.norm(grad_p[int_sl])),
-        float(np.linalg.norm(jxb[int_sl])),
-        1e-300,
-    )
-    fb_int_rel = float(np.linalg.norm(fb_res[int_sl])) / fb_int_scale
-    fb_int_max = float(np.max(fb_norm[int_sl]))
+    def force_balance(nodes):
+        """Scale the residual by the larger of the two force norms."""
+        scale = max(
+            float(np.linalg.norm(grad_p[nodes])),
+            float(np.linalg.norm(jxb[nodes])),
+            1e-300,
+        )
+        return float(np.linalg.norm(fb_res[nodes])) / scale, float(
+            np.max(fb_norm[nodes])
+        )
 
-    fb_outer_scale = max(
-        float(np.linalg.norm(grad_p[-1])), float(np.linalg.norm(jxb[-1])), 1e-300
-    )
-    fb_outer_rel = float(np.linalg.norm(fb_res[-1])) / fb_outer_scale
-    fb_outer_max = float(np.max(fb_norm[-1]))
-    fb_outer_gp = float(np.mean(gp_norm[-1]))
-    fb_outer_jxb = float(np.mean(jxb_norm[-1]))
+    interior = slice(1, -1) if n_rho >= 3 else slice(None)
+    fb_int_rel, fb_int_max = force_balance(interior)
+    fb_outer_rel, fb_outer_max = force_balance(-1)
+    fb_outer_gp = float(np.mean(np.linalg.norm(grad_p[-1], axis=-1)))
+    fb_outer_jxb = float(np.mean(np.linalg.norm(jxb[-1], axis=-1)))
 
     j2_sup = np.sum(J_vec**2, axis=-1)
     j2_rec = np.sum(J_rec_vec**2, axis=-1)
-    j2_rel_l2 = float(
-        np.linalg.norm(j2_rec - j2_sup) / max(float(np.linalg.norm(j2_sup)), 1e-300)
+    j2_rel_l2 = _relative_l2(j2_rec, j2_sup)
+    resolved = (rho_eval >= float(wout.rho_full[1])) & (rho_eval < 1.0 - 1e-12)
+    j2_int_rel_l2 = (
+        _relative_l2(j2_rec[resolved], j2_sup[resolved])
+        if np.any(resolved)
+        else j2_rel_l2
     )
-    resolved_mask = (rho_eval >= float(wout.rho_full[1])) & (rho_eval < 1.0 - 1e-12)
-    if np.any(resolved_mask):
-        j2_int_rel_l2 = float(
-            np.linalg.norm(j2_rec[resolved_mask] - j2_sup[resolved_mask])
-            / max(float(np.linalg.norm(j2_sup[resolved_mask])), 1e-300)
-        )
-    else:
-        j2_int_rel_l2 = j2_rel_l2
-    j_vec_rel_l2 = float(
-        np.linalg.norm(J_rec_vec - J_vec) / max(float(np.linalg.norm(J_vec)), 1e-300)
-    )
+    j_vec_rel_l2 = _relative_l2(J_rec_vec, J_vec)
 
     # Integrated toroidal plasma current I_p = int_0^1 ds int_0^{2*pi} du J^phi |g_vmec|
     # = signgs * 2*pi * int_0^1 currv_00(s) ds (exact from stored full-grid currvmnc).
