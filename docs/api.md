@@ -2,7 +2,7 @@
 
 ```python
 from agnimhd import (
-    EquilibriumData, Basis, DiffMat, AssemblyConfig, SolverConfig,
+    EquilibriumData, Basis, DiffMat, AssemblyConfig, SolverConfig, FourierWall,
     load, solve, from_desc, desc_from_eqdsk,
     growth_rate, eigenpair, growth_rate_and_grad, FORMAT_VERSION,
 )
@@ -67,6 +67,10 @@ toroidal mode family `family`, then the JD coarse level on the nodes of
 free-boundary basis it also stores the vacuum response of `family`, or of
 `n_mode_axisym` on a tokamak, as `phi_matrix`, and the `phi_*` options set its
 accuracy ([DESC coupling](desc.md#one-equilibrium-from_desc)). Needs DESC.
+The keyword-only `wall` option places a finite conducting wall around the
+plasma. The [wall quadrature options](free_boundary.md#options-for-the-vacuum-response)
+control its evaluation and source grids and polar quadrature.
+
 `desc_from_eqdsk(path, psi_n_edge=0.99, L=24, M=24, profile_L=24, solve=True, solve_options=None)`
 returns a fixed-boundary DESC `Equilibrium` from an EFIT g-file, solved at the
 g-file's pressure and ι = 1/q (a port of D. Panici's
@@ -153,7 +157,8 @@ See [Choosing options](options.md) for how to set them.
   `operator_dtype(config, diffmat)` (complex for `axisym=True` or a complex
   `D_zeta`).
 - `agnimhd.adapters.desc_vacuum`: DESC's boundary vacuum response,
-  `phi_scaffold` (the static, resolution-only part, once) and
+  `phi_scaffold` (the static, resolution-only part, once; also builds
+  `WallScaffold` when `wall=FourierWall(...)` is given) and
   `phi_matrix(eq, params, scaffold, bnd_rtz)` (the matrix at `params`, jit- and
   grad-safe), which `from_desc(..., free_boundary=True)` calls.
 - `agnimhd.solvers`: `jacobi_davidson`, the Fourier-mode preconditioner of

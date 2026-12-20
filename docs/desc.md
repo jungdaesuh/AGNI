@@ -33,6 +33,7 @@ JD coarse level. `agnimhd solve eq.h5 --res n_rho,n_theta,n_zeta` calls it.
 | `density` | `False` | weight the kinetic energy with `ni / max(ni)`. Without a density profile every node has weight one |
 | `coarse` | `None` | the JD coarse level, `basis.coarse(n_theta, n_zeta)` |
 | `free_boundary` | `basis.free_boundary` | also store the vacuum response of the boundary ([Free boundary](free_boundary.md)) |
+| `wall`, `wall_n_theta` … `wall_q` | `None` | enclosing `FourierWall` conducting wall and its quadrature ([Conducting wall](free_boundary.md#conducting-wall)) |
 | `n_mode_axisym` | 1 | toroidal mode number of the vacuum response of a tokamak |
 | `stellsym` | `eq.sym` | evaluate one node of each mirror pair, see below |
 | `phi_n_theta` … `phi_chunk_size` | | accuracy and cost of the vacuum response ([Free boundary](free_boundary.md#options-for-the-vacuum-response)) |
@@ -133,6 +134,7 @@ stability = AgniStability(eq, basis, family=0, solver=solver, coarse=basis.coars
 | `sigma_factor`, `sigma_floor` | `None`, 1e-7 | with `warm_start`, set the shift to `sigma_factor` times the previous γ², at least `sigma_floor`. A solve that ends within a factor 1.3 of its shift is redone at `solver.sigma`. 2 is a good factor |
 | `stellsym` | `eq.sym` | evaluate the boundary geometry of the vacuum response on one node of each mirror pair |
 | `phi_n_theta` … `phi_chunk_size` | | as for `from_desc` |
+| `wall`, `wall_n_theta` … `wall_q` | `None` | enclosing `FourierWall` conducting wall and its quadrature (fixed during optimization) |
 | `target`, `bounds`, `weight`, `name` | target 0 | as for every DESC objective |
 
 `build()` runs once. It makes the nodes and `DiffMat` of `basis` for `family`

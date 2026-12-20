@@ -171,6 +171,20 @@ B<sub>n</sub>. Both are evaluated with DESC's high-order singular quadrature
 (Malhotra et al. 2019), and the identity is solved by least squares for Φ in a
 Fourier basis on the boundary (`agnimhd.adapters.desc_vacuum`).
 
+With a finite conducting wall (`wall=agnimhd.FourierWall(...)`), the vacuum
+domain is the annular region between the plasma boundary S<sub>p</sub> and the
+enclosing wall S<sub>w</sub> with ∂Φ/∂n<sub>w</sub> = 0 on S<sub>w</sub>.
+Green's third identity on both surfaces gives a coupled 2×2 boundary integral
+system for Ψ = −Φ:
+(D<sub>pp</sub> − ½I)Ψ<sub>p</sub> − D<sub>pw</sub>Ψ<sub>w</sub> = S<sub>pp</sub>B<sub>n</sub>
+and D<sub>wp</sub>Ψ<sub>p</sub> − (D<sub>ww</sub> + ½I)Ψ<sub>w</sub> = S<sub>wp</sub>B<sub>n</sub>.
+Self-blocks use BIEST singular quadrature, cross-surface double layers use
+smooth density subtraction so gradients remain smooth across nearest-node
+transitions, and for `family = 0` replacing the wall constant-mode column by a
+wall-only Fredholm slack column fixes the additive potential gauge while
+absorbing the discrete Gauss-law compatibility residual without perturbing the
+plasma equation.
+
 The vacuum is the same in every field period, so P splits into families in the
 same way as A. The response of family x is the full-torus response folded onto
 one period with the phase exp(2πixp/NFP) of period p, as D<sub>x</sub> is
