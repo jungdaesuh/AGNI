@@ -92,6 +92,8 @@ def from_desc(
     phi_q=None,
     phi_chunk_size=None,
     n_mode_axisym=1,
+    _phi_cache=None,
+    *,
     wall=None,
     wall_n_theta=None,
     wall_n_zeta=None,
@@ -100,7 +102,6 @@ def from_desc(
     wall_st=None,
     wall_sz=None,
     wall_q=None,
-    _phi_cache=None,
 ):
     """Evaluate a DESC equilibrium on the PEST nodes of ``basis``.
 
@@ -143,6 +144,16 @@ def from_desc(
         is then free-boundary. Default ``basis.free_boundary``, the basis that
         puts its outer radial node at ``rho = 1``; any other basis must already
         end there (``radial="lobatto"``).
+    wall : FourierWall, optional
+        Enclosing conducting wall surface for a two-surface free-boundary vacuum
+        response (``dPhi/dn = 0`` on the wall). Propagated to ``coarse``.
+        Default None (wall at infinity).
+    wall_n_theta, wall_n_zeta : int, optional
+        Wall evaluation grid resolution; defaults to the plasma boundary shell.
+    wall_n_theta_src, wall_n_zeta_src : int, optional
+        Wall source quadrature resolution; defaults to twice the wall eval grid.
+    wall_st, wall_sz, wall_q : int, optional
+        Wall BIEST interpolator support; all three or none (heuristic).
     phi_n_theta, phi_n_zeta : int, optional
         Resolution of the singular integral's source quadrature; default twice
         the shell's. See :func:`~agnimhd.adapters.desc_vacuum.phi_scaffold`.
@@ -155,16 +166,6 @@ def from_desc(
         vacuum response is for; must equal the solve's
         ``AssemblyConfig.n_mode_axisym`` (default 1, as there). Ignored in 3D,
         where the family sets it.
-    wall : FourierWall, optional
-        Enclosing conducting wall surface for a two-surface free-boundary vacuum
-        response (``dPhi/dn = 0`` on the wall). Propagated to ``coarse``.
-        Default None (wall at infinity).
-    wall_n_theta, wall_n_zeta : int, optional
-        Wall evaluation grid resolution; defaults to the plasma boundary shell.
-    wall_n_theta_src, wall_n_zeta_src : int, optional
-        Wall source quadrature resolution; defaults to twice the wall eval grid.
-    wall_st, wall_sz, wall_q : int, optional
-        Wall BIEST interpolator support; all three or none (heuristic).
 
     Returns
     -------

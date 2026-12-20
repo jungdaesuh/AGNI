@@ -9,59 +9,28 @@ in the two-surface annular vacuum boundary-integral solve.
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.integrate import quad
 from scipy.optimize import minimize, minimize_scalar
 
+from ._enclosure import Surface, check_nested, exclude_zero
 from .backend import errorif
 
 __all__ = ["FourierWall"]
 
 
-def _cross2d(u, v):
-    """2-D scalar cross product ``u_x v_y - u_y v_x``."""
-    return u[..., 0] * v[..., 1] - u[..., 1] * v[..., 0]
-
-
-def _polygon_self_intersects(poly):
-    """Return True if closed 2-D polygon ``poly`` (shape ``(n, 2)``) self-intersects,
-    has zero-length edges, or touches itself at non-adjacent edges."""
-    n = poly.shape[0]
-    p1 = poly
-    p2 = np.roll(poly, -1, axis=0)
-    edge = p2 - p1
-    edge_len = np.linalg.norm(edge, axis=-1)
-    scale = float(np.max(np.ptp(poly, axis=0)))
-    tol = 1e-12 * max(scale, 1.0)
-    if np.any(edge_len <= tol):
-        return True
-
-    # Non-adjacent pairs (i, j) with j > i + 1, excluding wrap-around (0, n - 1).
-    ii, jj = np.triu_indices(n, k=2)
-    keep = ~((ii == 0) & (jj == n - 1))
-    ii, jj = ii[keep], jj[keep]
-
-    a1, a2 = p1[ii], p2[ii]
-    b1, b2 = p1[jj], p2[jj]
-
-    # Bounding-box prefilter (also handles collinear overlap).
-    box = (
-        (np.minimum(a1[:, 0], a2[:, 0]) <= np.maximum(b1[:, 0], b2[:, 0]) + tol)
-        & (np.minimum(b1[:, 0], b2[:, 0]) <= np.maximum(a1[:, 0], a2[:, 0]) + tol)
-        & (np.minimum(a1[:, 1], a2[:, 1]) <= np.maximum(b1[:, 1], b2[:, 1]) + tol)
-        & (np.minimum(b1[:, 1], b2[:, 1]) <= np.maximum(a1[:, 1], a2[:, 1]) + tol)
-    )
-    if not np.any(box):
-        return False
-
-    a1, a2, b1, b2 = a1[box], a2[box], b1[box], b2[box]
-    ab = a2 - a1
-    cd = b2 - b1
-    d1 = _cross2d(cd, a1 - b1)
-    d2 = _cross2d(cd, a2 - b1)
-    d3 = _cross2d(ab, b1 - a1)
-    d4 = _cross2d(ab, b2 - a1)
-    area_tol2 = (tol * max(scale, 1.0)) ** 2
-    return bool(np.any((d1 * d2 <= area_tol2) & (d3 * d4 <= area_tol2)))
+def _mode_indices(values, name):
+    """Normalize scalar integer-valued harmonics without silently losing a mode."""
+    modes = []
+    for value in values:
+        v = np.asarray(value)
+        errorif(
+            v.ndim != 0
+            or v.dtype.kind not in "iuf"
+            or (v.dtype.kind == "f" and (not np.isfinite(v) or v != np.trunc(v))),
+            ValueError,
+            f"FourierWall {name} modes must be finite integers, got {value!r}.",
+        )
+        modes.append(int(v))
+    return tuple(modes)
 
 
 def _local_minima_candidates(arr):
@@ -106,26 +75,6 @@ def _local_minima_candidates(arr):
     return flat[np.argsort(arr.ravel()[flat])]
 
 
-def _winding_and_min_distance(pts, poly):
-    """Exact 2-D winding number and minimum distance from ``pts`` (M, 2) to the
-    closed polygon ``poly`` (N, 2)."""
-    a = poly[None, :, :]  # (1, N, 2)
-    b = np.roll(poly, -1, axis=0)[None, :, :]  # (1, N, 2)
-    p = pts[:, None, :]  # (M, 1, 2)
-
-    va = a - p
-    vb = b - p
-    angles = np.arctan2(_cross2d(va, vb), np.sum(va * vb, axis=-1))
-    winding = np.sum(angles, axis=-1) / (2.0 * np.pi)
-
-    ab = b - a
-    ab2 = np.maximum(np.sum(ab * ab, axis=-1), 1e-300)
-    t = np.clip(np.sum((p - a) * ab, axis=-1) / ab2, 0.0, 1.0)
-    proj = a + t[..., None] * ab
-    min_dist = np.min(np.linalg.norm(p - proj, axis=-1), axis=-1)
-    return winding, min_dist
-
-
 @dataclass(frozen=True)
 class FourierWall:
     """Closed toroidal conducting wall in cylindrical Fourier harmonics.
@@ -137,8 +86,9 @@ class FourierWall:
         Z(theta, phi) = sum_k [ Z_sin[k] sin(m[k]*theta - n[k]*phi)
                               + Z_cos[k] cos(m[k]*theta - n[k]*phi) ]
 
-    where ``n[k]`` are full-torus toroidal mode numbers (``0`` for axisymmetric
-    walls, or multiples of ``NFP`` for ``NFP``-period stellarator walls).
+    Both ``m[k]`` and ``n[k]`` must be integers. The ``n[k]`` are full-torus
+    toroidal mode numbers (``0`` for axisymmetric walls, or multiples of
+    ``NFP`` for ``NFP``-period stellarator walls).
 
     Both clockwise (DESC) and counter-clockwise (VMEC) poloidal
     orientations are accepted; :meth:`geometry` automatically orients the
@@ -162,8 +112,8 @@ class FourierWall:
     _outward_sign: float = 1.0
 
     def __post_init__(self):
-        m = tuple(int(v) for v in self.m)
-        n = tuple(int(v) for v in self.n)
+        m = _mode_indices(self.m, "m")
+        n = _mode_indices(self.n, "n")
         R_cos = tuple(float(v) for v in self.R_cos)
         Z_sin = tuple(float(v) for v in self.Z_sin)
         R_sin = None if self.R_sin is None else tuple(float(v) for v in self.R_sin)
@@ -204,10 +154,8 @@ class FourierWall:
         object.__setattr__(self, "R_sin", R_sin)
         object.__setattr__(self, "Z_cos", Z_cos)
 
-        # Verify R > 0, non-degenerate embedding (no cusps, pinches, or
-        # self-intersections — checked both on a dense grid and continuously
-        # via local optimization + Hopf turning number), and determine the
-        # outward-normal sign via signed enclosed volume
+        # Check R > 0 and exclude cusps, pinches, and self-intersections.
+        # Determine the outward-normal sign via signed enclosed volume
         # V_signed = int (1/2) R^2 (-dZ/dtheta) dtheta dphi.
         m_max = max(abs(v) for v in m)
         n_max = max(abs(v) for v in n)
@@ -219,40 +167,19 @@ class FourierWall:
         dt = 2.0 * np.pi / n_t
         dp = 2.0 * np.pi / n_p
         T, P = np.meshgrid(th, ph, indexing="ij")
-        R, Z, R_t, Z_t, R_p, Z_p = self._eval_raw(T.ravel(), P.ravel())
-        R_2d = R.reshape(n_t, n_p)
-        Z_2d = Z.reshape(n_t, n_p)
+        R, _, R_t, Z_t, R_p, Z_p = self._eval_raw(T.ravel(), P.ravel())
 
-        # 1. Continuous minimum of R(theta, phi) > 0 across every grid local minimum
-        r_min = float(np.min(R_2d))
-        if r_min > 0.0:
-            for k_flat in _local_minima_candidates(R_2d):
-                i0, j0 = np.unravel_index(int(k_flat), R_2d.shape)
-                if is_ax:
-                    res = minimize_scalar(
-                        lambda t: float(self._eval_raw([t], [0.0])[0][0]),
-                        bounds=(th[i0] - dt, th[i0] + dt),
-                        method="bounded",
-                        options={"xatol": 1e-12},
-                    )
-                    r_min = min(r_min, float(res.fun))
-                else:
-                    for ph_init in (ph[j0], ph[j0] - 0.5 * dp, ph[j0] + 0.5 * dp):
-                        res = minimize(
-                            lambda x: float(self._eval_raw([x[0]], [x[1]])[0][0]),
-                            [th[i0], ph_init],
-                            method="Nelder-Mead",
-                            options={"xatol": 1e-11, "fatol": 1e-13, "maxiter": 200},
-                        )
-                        r_min = min(r_min, float(res.fun))
-                        if r_min <= 0.0:
-                            break
-                if r_min <= 0.0:
-                    break
-        errorif(
-            r_min <= 0.0,
-            ValueError,
-            f"FourierWall crosses or reaches R <= 0 (min R = {r_min:.6g}).",
+        # 1. A continuous radius with a positive sample stays positive if
+        # (R, 0) never reaches the origin, even between nearby local minima.
+        radius_error = "FourierWall reaches R <= 0 or is too close to the axis."
+        errorif(np.min(R) <= 0, ValueError, radius_error)
+        surface = Surface.from_wall(self)
+        exclude_zero(
+            surface.modes,
+            surface.coefficients * [1, 0],
+            np.array([np.pi, np.pi]),
+            surface.tol,
+            radius_error,
         )
 
         # 2. Continuous minimum of poloidal speed |d(R,Z)/dtheta| and surface Jacobian
@@ -265,9 +192,6 @@ class FourierWall:
             "(cusp or collapsed cross-section).",
         )
         min_spd2 = float(np.min(spd2_2d))
-        min_spd_phi = float(
-            ph[int(np.unravel_index(int(np.argmin(spd2_2d)), spd2_2d.shape)[1])]
-        )
         # Refine every grid local minimum of spd2 continuously to catch shifted cusps.
         for k_flat in _local_minima_candidates(spd2_2d):
             i0, j0 = np.unravel_index(int(k_flat), spd2_2d.shape)
@@ -290,7 +214,6 @@ class FourierWall:
                     )
                     if float(res.fun) < min_spd2:
                         min_spd2 = float(res.fun)
-                        min_spd_phi = float(np.mod(res.x[1], 2.0 * np.pi))
                     if min_spd2 <= 1e-16 * max_spd2:
                         break
             if min_spd2 <= 1e-16 * max_spd2:
@@ -364,26 +287,8 @@ class FourierWall:
             "FourierWall cross-section pinches or reverses orientation.",
         )
 
-        # 4. Non-self-intersection on every toroidal slice + continuous Hopf
-        # turning number |rot| == 1 (catches arbitrarily small shifted loops).
-        for k_phi in range(n_p):
-            poly = np.column_stack([R_2d[:, k_phi], Z_2d[:, k_phi]])
-            errorif(
-                _polygon_self_intersects(poly),
-                ValueError,
-                f"FourierWall cross-section self-intersects at "
-                f"phi = {ph[k_phi]:.6g} rad.",
-            )
-
-        if is_ax:
-            turn_phis = [0.0]
-        else:
-            n_turn = min(n_p, max(8, 2 * n_max + 1))
-            turn_phis = list(np.linspace(0.0, 2.0 * np.pi, n_turn, endpoint=False))
-            turn_phis.append(min_spd_phi)
-
-        for phi_v in turn_phis:
-            self._check_slice_simple_continuous(phi_v, th, max_spd2)
+        # 4. Exclude coincident points over the full toroidal angle range.
+        self._check_simple_sections()
 
         object.__setattr__(self, "_outward_sign", 1.0 if dvol > 0.0 else -1.0)
 
@@ -430,76 +335,8 @@ class FourierWall:
             f"{label} coordinates must all be finite.",
         )
 
-        n_t = max(128, 16 * (max(abs(v) for v in self.m) + 1))
-        th = np.linspace(0.0, 2.0 * np.pi, n_t, endpoint=False)
-
-        if self.is_axisymmetric:
-            Rw, Zw, _, _, _, _ = self._eval_raw(th, np.zeros_like(th))
-            poly = np.column_stack([Rw, Zw])
-            scale = float(np.max(np.ptp(poly, axis=0)))
-            tol = 1e-12 * max(scale, 1.0)
-            max_edge = float(
-                np.max(np.linalg.norm(np.roll(poly, -1, axis=0) - poly, axis=-1))
-            )
-            winding, min_dist = _winding_and_min_distance(
-                np.column_stack([R_arr, Z_arr]), poly
-            )
-            outside = ~(np.abs(np.abs(winding) - 1.0) <= 0.1) | ~(min_dist > tol)
-            # Confirm all near-boundary points against the exact smooth curve so
-            # convex-arc sagitta never falsely rejects and concave-arc sagitta
-            # never falsely accepts.
-            near_bnd = np.flatnonzero(min_dist <= 2.0 * max_edge)
-            for idx in near_bnd:
-                sc = self._signed_clearance_point(
-                    float(R_arr[idx]), float(Z_arr[idx]), 0.0, th
-                )
-                is_inside = bool(np.isfinite(sc) and sc > tol)
-                outside[idx] = not is_inside
-                min_dist[idx] = (
-                    sc if is_inside else (abs(sc) if np.isfinite(sc) else 0.0)
-                )
-            n_bad = int(np.sum(outside))
-            d_min = float(np.min(min_dist))
-        else:
-            phi_mod = np.mod(phi_arr, 2.0 * np.pi)
-            _, first_idx, inv = np.unique(
-                np.round(phi_mod, 12), return_index=True, return_inverse=True
-            )
-            n_bad = 0
-            d_min = float("inf")
-            for g_idx, rep in enumerate(first_idx):
-                mask = inv == g_idx
-                phi_val = float(phi_arr[rep])
-                Rw, Zw, _, _, _, _ = self._eval_raw(th, np.full_like(th, phi_val))
-                poly = np.column_stack([Rw, Zw])
-                scale = float(np.max(np.ptp(poly, axis=0)))
-                tol = 1e-12 * max(scale, 1.0)
-                max_edge = float(
-                    np.max(np.linalg.norm(np.roll(poly, -1, axis=0) - poly, axis=-1))
-                )
-                R_m, Z_m = R_arr[mask], Z_arr[mask]
-                winding, min_dist = _winding_and_min_distance(
-                    np.column_stack([R_m, Z_m]), poly
-                )
-                outside = ~(np.abs(np.abs(winding) - 1.0) <= 0.1) | ~(min_dist > tol)
-                near_bnd = np.flatnonzero(min_dist <= 2.0 * max_edge)
-                for idx in near_bnd:
-                    sc = self._signed_clearance_point(
-                        float(R_m[idx]), float(Z_m[idx]), phi_val, th
-                    )
-                    is_inside = bool(np.isfinite(sc) and sc > tol)
-                    outside[idx] = not is_inside
-                    min_dist[idx] = (
-                        sc if is_inside else (abs(sc) if np.isfinite(sc) else 0.0)
-                    )
-                n_bad += int(np.sum(outside))
-                d_min = min(d_min, float(np.min(min_dist)))
-
-        errorif(
-            n_bad > 0,
-            ValueError,
-            f"FourierWall does not strictly enclose {label}: {n_bad} of {R_arr.size} "
-            f"points lie on or outside the wall (min wall distance = {d_min:.6g}).",
+        Surface.from_wall(self).check_points(
+            np.column_stack((R_arr, Z_arr)), phi_arr, label
         )
 
     def _signed_clearance_point(self, r_p, z_p, phi_p, th_init):
@@ -533,165 +370,58 @@ class FourierWall:
     def check_encloses_surface(
         self, eval_plasma_rz, n_theta, n_zeta, nfp, label="plasma boundary"
     ):
-        """Continuously verify that a smooth periodic plasma surface
-        ``eval_plasma_rz(th, phi)`` lies strictly inside this wall (catches
-        off-grid crossings between slices)."""
-        n_t = max(64, int(n_theta))
-        max_n = max((abs(v) for v in self.n), default=0)
-        n_p = (
-            1
-            if (self.is_axisymmetric and int(n_zeta) == 1)
-            else max(32, int(n_zeta), 8 * max(1, max_n // max(int(nfp), 1)))
+        """Check the periodic interpolant of a resolved plasma boundary.
+
+        Supply enough nodes to resolve both angular spectra over one period
+        of the joint geometry. Contact and unresolved clearance are rejected.
+        """
+        nt = max(64, int(n_theta))
+        nz = 1 if int(n_zeta) == 1 else max(32, int(n_zeta))
+        t, phi = np.meshgrid(
+            np.arange(nt) * (2 * np.pi / nt),
+            np.arange(nz) * (2 * np.pi / (nfp * nz)),
+            indexing="ij",
         )
-        th_p = np.linspace(0.0, 2.0 * np.pi, n_t, endpoint=False)
-        ph_p = np.linspace(0.0, 2.0 * np.pi / max(int(nfp), 1), n_p, endpoint=False)
-        T, P = np.meshgrid(th_p, ph_p, indexing="ij")
-        R_g, Z_g = eval_plasma_rz(T.ravel(), P.ravel())
-        self.check_encloses(R_g, P.ravel(), Z_g, label=label)
-
-        # Continuous signed-clearance refinement from the tightest grid points +
-        # toroidal half-step midpoints so off-grid crossings cannot slip through.
-        n_tw = max(64, 8 * (max(abs(v) for v in self.m) + 1))
-        th_w = np.linspace(0.0, 2.0 * np.pi, n_tw, endpoint=False)
-        R_2d = np.asarray(R_g, dtype=np.float64).reshape(n_t, n_p)
-        Z_2d = np.asarray(Z_g, dtype=np.float64).reshape(n_t, n_p)
-        # Fast approximate clearance on grid to pick tightest seeds
-        approx_d = np.empty((n_t, n_p), dtype=np.float64)
-        for j in range(n_p):
-            Rw, Zw, _, _, _, _ = self._eval_raw(th_w, np.full_like(th_w, ph_p[j]))
-            d2 = (R_2d[:, j : j + 1] - Rw[None, :]) ** 2 + (
-                Z_2d[:, j : j + 1] - Zw[None, :]
-            ) ** 2
-            approx_d[:, j] = np.sqrt(np.min(d2, axis=-1))
-
-        scale = float(np.max(np.ptp(R_2d)) + np.max(np.ptp(Z_2d)))
-        tol = 1e-12 * max(scale, 1.0)
-        dp = (2.0 * np.pi / max(int(nfp), 1)) / n_p
-        min_clear = float("inf")
-        worst_pt = (0.0, 0.0)
-
-        def _obj(x):
-            rp, zp = eval_plasma_rz(np.array([x[0]]), np.array([x[1]]))
-            return self._signed_clearance_point(
-                float(rp[0]), float(zp[0]), float(x[1]), th_w
-            )
-
-        for k_flat in _local_minima_candidates(approx_d):
-            i0, j0 = np.unravel_index(int(k_flat), approx_d.shape)
-            shifts = (0.0,) if n_p == 1 else (0.0, 0.5 * dp, -0.5 * dp)
-            for sp in shifts:
-                if n_p == 1:
-                    r = minimize_scalar(
-                        lambda t: _obj([t, 0.0]),
-                        bounds=(
-                            th_p[i0] - 2.0 * np.pi / n_t,
-                            th_p[i0] + 2.0 * np.pi / n_t,
-                        ),
-                        method="bounded",
-                        options={"xatol": 1e-10},
-                    )
-                    val, pt = float(r.fun), (float(r.x), 0.0)
-                else:
-                    r = minimize(
-                        _obj,
-                        [th_p[i0], ph_p[j0] + sp],
-                        method="Nelder-Mead",
-                        options={"xatol": 1e-8, "fatol": 1e-10, "maxiter": 100},
-                    )
-                    val, pt = float(r.fun), (float(r.x[0]), float(r.x[1]))
-                if val < min_clear:
-                    min_clear, worst_pt = val, pt
-                if min_clear <= tol:
-                    break
-            if min_clear <= tol:
-                break
-
-        errorif(
-            not np.isfinite(min_clear) or min_clear <= tol,
-            ValueError,
-            f"FourierWall does not strictly enclose {label}: continuous clearance "
-            f"reached {min_clear:.6g} at "
-            f"(theta={worst_pt[0]:.6g}, phi={worst_pt[1]:.6g}).",
+        r, z = eval_plasma_rz(t.ravel(), phi.ravel())
+        plasma = Surface.from_grid(
+            np.asarray(r).reshape(nt, nz), np.asarray(z).reshape(nt, nz), nfp
         )
+        check_nested(plasma, Surface.from_wall(self), nfp, label)
 
     def _pol_speed2(self, theta, phi):
         """Scalar ``R_theta^2 + Z_theta^2`` at ``(theta, phi)``."""
         _, _, rt, zt, _, _ = self._eval_raw([theta], [phi])
         return float(rt[0] ** 2 + zt[0] ** 2)
 
-    def _eval_d2_theta(self, theta, phi):
-        """Evaluate ``(R_t, Z_t, R_tt, Z_tt)`` at 1-D arrays ``(theta, phi)``."""
-        theta = np.asarray(theta, dtype=np.float64)
-        phi = np.asarray(phi, dtype=np.float64)
-        m = np.asarray(self.m, dtype=np.float64)[:, None]
-        n = np.asarray(self.n, dtype=np.float64)[:, None]
-        ang = m * theta[None, :] - n * phi[None, :]
-        c, s = np.cos(ang), np.sin(ang)
-        rc = np.asarray(self.R_cos, dtype=np.float64)[:, None]
-        zs = np.asarray(self.Z_sin, dtype=np.float64)[:, None]
-        R_t = np.sum((-m * rc) * s, axis=0)
-        Z_t = np.sum((m * zs) * c, axis=0)
-        R_tt = np.sum((-(m**2) * rc) * c, axis=0)
-        Z_tt = np.sum((-(m**2) * zs) * s, axis=0)
-        if self.R_sin is not None:
-            rs = np.asarray(self.R_sin, dtype=np.float64)[:, None]
-            R_t = R_t + np.sum((m * rs) * c, axis=0)
-            R_tt = R_tt + np.sum((-(m**2) * rs) * s, axis=0)
-        if self.Z_cos is not None:
-            zc = np.asarray(self.Z_cos, dtype=np.float64)[:, None]
-            Z_t = Z_t + np.sum((-m * zc) * s, axis=0)
-            Z_tt = Z_tt + np.sum((-(m**2) * zc) * c, axis=0)
-        return R_t, Z_t, R_tt, Z_tt
+    def _check_simple_sections(self):
+        """Exclude zeros of the normalized chord between every pair of angles.
 
-    def _check_slice_simple_continuous(self, phi_v, th_grid, max_spd2):
-        """Check that the cross-section at ``phi_v`` has no hidden cusp/loop via
-        continuous speed-minimum refinement and Hopf's turning-number theorem."""
-        dt = 2.0 * np.pi / th_grid.size
-        _, _, rt_g, zt_g, _, _ = self._eval_raw(th_grid, np.full_like(th_grid, phi_v))
-        sp_g = rt_g**2 + zt_g**2
-        if float(np.ptp(sp_g)) <= 1e-13 * max_spd2:
-            dips = np.array([], dtype=int)
-        else:
-            dips = np.where(
-                (sp_g <= np.roll(sp_g, 1))
-                & (sp_g <= np.roll(sp_g, -1))
-                & ((sp_g < np.roll(sp_g, 1)) | (sp_g < np.roll(sp_g, -1)))
-            )[0]
-        pts = []
-        for idx in dips:
-            r_opt = minimize_scalar(
-                lambda t: self._pol_speed2(t, phi_v),
-                bounds=(th_grid[idx] - dt, th_grid[idx] + dt),
-                method="bounded",
-                options={"xatol": 1e-12},
-            )
-            errorif(
-                float(r_opt.fun) <= 1e-16 * max_spd2,
-                ValueError,
-                f"FourierWall has a degenerate poloidal tangent (cusp) at "
-                f"phi = {phi_v:.6g} rad.",
-            )
-            pts.append(float(np.mod(r_opt.x, 2.0 * np.pi)))
+        For X = (R, Z) at fixed phi, every unordered pair is u +/- v with
+        0 < v <= pi/2. Divide X(u+v) - X(u-v) by 2 sin(v) to remove the
+        coincident-angle diagonal. At v = 0 this extends to the tangent.
+        """
+        # Each harmonic contributes sin(m*v)/sin(v) times its derivative
+        # with respect to phase. Expand that ratio as a sum of exponentials
+        # with frequencies 1-|m|, 3-|m|, ..., |m|-1 and overall sign(m).
+        # This avoids division near v = 0 and gives global derivative bounds.
+        frequencies, cos_coeff, sin_coeff = [], [], []
+        for i, (m, n) in enumerate(zip(self.m, self.n)):
+            rs = self.R_sin[i] if self.R_sin is not None else 0.0
+            zc = self.Z_cos[i] if self.Z_cos is not None else 0.0
+            sign = 1 if m > 0 else -1
+            for k in range(1 - abs(m), abs(m), 2):
+                frequencies.append((m, k, -n))
+                cos_coeff.append((sign * rs, sign * self.Z_sin[i]))
+                sin_coeff.append((-sign * self.R_cos[i], -sign * zc))
 
-        def _dtheta_turn(t):
-            rt, zt, rtt, ztt = self._eval_d2_theta([t], [phi_v])
-            return float((rt[0] * ztt[0] - zt[0] * rtt[0]) / (rt[0] ** 2 + zt[0] ** 2))
-
-        rot, _ = quad(
-            _dtheta_turn,
-            0.0,
-            2.0 * np.pi,
-            points=pts,
-            limit=200,
-            epsabs=1e-6,
-            epsrel=1e-6,
-        )
-        rot /= 2.0 * np.pi
-        errorif(
-            abs(abs(rot) - 1.0) > 1e-2,
-            ValueError,
-            f"FourierWall cross-section self-intersects "
-            f"(turning number = {rot:.4f} != +-1 at phi = {phi_v:.6g} rad).",
+        coeff = np.asarray(cos_coeff) - 1j * np.asarray(sin_coeff)
+        exclude_zero(
+            np.asarray(frequencies, dtype=float),
+            coeff,
+            np.array([np.pi, np.pi / 4, np.pi]),
+            1e-12 * np.abs(coeff).sum(axis=0),
+            "FourierWall cross-section self-intersects or is too close "
+            "to self-contact to resolve.",
         )
 
     def _eval_raw(self, theta, phi):

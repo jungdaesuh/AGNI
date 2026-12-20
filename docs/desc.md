@@ -33,10 +33,10 @@ JD coarse level. `agnimhd solve eq.h5 --res n_rho,n_theta,n_zeta` calls it.
 | `density` | `False` | weight the kinetic energy with `ni / max(ni)`. Without a density profile every node has weight one |
 | `coarse` | `None` | the JD coarse level, `basis.coarse(n_theta, n_zeta)` |
 | `free_boundary` | `basis.free_boundary` | also store the vacuum response of the boundary ([Free boundary](free_boundary.md)) |
+| `wall`, `wall_n_theta` … `wall_q` | `None` | enclosing `FourierWall` conducting wall and its quadrature ([Conducting wall](free_boundary.md#conducting-wall)) |
 | `n_mode_axisym` | 1 | toroidal mode number of the vacuum response of a tokamak |
 | `stellsym` | `eq.sym` | evaluate one node of each mirror pair, see below |
 | `phi_n_theta` … `phi_chunk_size` | | accuracy and cost of the vacuum response ([Free boundary](free_boundary.md#options-for-the-vacuum-response)) |
-| `wall`, `wall_n_theta` … `wall_q` | `None` | enclosing `FourierWall` conducting wall and its quadrature ([Conducting wall](free_boundary.md#conducting-wall)) |
 
 On a stellarator-symmetric equilibrium `from_desc` maps and evaluates only one
 node of each mirror pair (θ, ζ) → (−θ, −ζ) and fills in the rest with

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .._enclosure import Surface, check_nested
 from ..backend import errorif, jax, jnp
 from ._stellsym import PARITY, half_and_mirror, mirror_field, mirror_phi, mirror_rtz
 
@@ -141,6 +142,7 @@ class PhiScaffold:
     source_transform: object = None
     eval_transform: object = None
     wall: WallScaffold = None
+    boundary_transforms: tuple = None
 
     @property
     def upscaled(self):
@@ -148,43 +150,14 @@ class PhiScaffold:
         return self.src_nodes is not None
 
 
-def _check_eq_enclosed_by_wall(eq, wall, nfp_surf=None):
-    """Eagerly verify ``eq``'s plasma boundary lies strictly inside ``wall``
-    both on a dense grid and continuously between sample slices across the
-    joint periodicity ``gcd(eq.NFP, nfp_surf)``."""
-    from desc.grid import LinearGrid
-
-    from ._vacuum.laplace import _eval_trig_2d
-
-    # Exact Nyquist sampling of DESC's band-limited (M, N) boundary surface
-    n_t_nyq = max(16, 2 * int(eq.M) + 2)
-    n_z_nyq = 1 if int(eq.N) == 0 else max(8, 2 * int(eq.N) + 2)
-    nyq_grid = LinearGrid(rho=1.0, theta=n_t_nyq, zeta=n_z_nyq, NFP=eq.NFP, sym=False)
-    d = eq.compute(["R", "Z"], grid=nyq_grid)
-    Rp_2d = np.asarray(nyq_grid.meshgrid_reshape(d["R"], "rtz")[0], dtype=np.float64)
-    Zp_2d = np.asarray(nyq_grid.meshgrid_reshape(d["Z"], "rtz")[0], dtype=np.float64)
-    nfp_eq = int(eq.NFP)
-    nfp_check = nfp_eq if nfp_surf is None else math.gcd(nfp_eq, int(nfp_surf))
-
-    def _eval_plasma_rz(th, phi):
-        return _eval_trig_2d(Rp_2d, th, phi, nfp_eq), _eval_trig_2d(
-            Zp_2d, th, phi, nfp_eq
-        )
-
-    if wall.is_axisymmetric and int(eq.N) == 0:
-        n_z_check = 1
-    else:
-        max_n_eq = int(eq.N) * (nfp_eq // nfp_check)
-        max_n_w = max(abs(v) for v in wall.n) // nfp_check
-        n_z_check = max(32 * (nfp_eq // nfp_check), 4 * max(max_n_eq, max_n_w) + 1)
-
-    wall.check_encloses_surface(
-        _eval_plasma_rz,
-        max(64, 4 * int(eq.M) + 1),
-        n_z_check,
-        nfp_check,
-        label="DESC plasma boundary",
-    )
+def _desc_boundary(transforms, params, nfp_surf):
+    """Resolve the native DESC boundary independently of the PEST quadrature."""
+    rt, zt = transforms
+    grid = rt.grid
+    r = grid.meshgrid_reshape(rt.transform(params["R_lmn"]), "rtz")[0]
+    z = grid.meshgrid_reshape(zt.transform(params["Z_lmn"]), "rtz")[0]
+    nfp = int(grid.NFP)
+    return r, z, nfp, math.gcd(nfp, int(nfp_surf))
 
 
 def _build_wall_scaffold(
@@ -468,9 +441,22 @@ def phi_scaffold(
     else:
         source_transform = eval_transform = transform(eval_grid, pinv=True)
     wall_scaffold = None
+    boundary_transforms = None
     if wall is not None:
         wall.check_nfp(NFP_surf)
-        _check_eq_enclosed_by_wall(eq, wall, nfp_surf=NFP_surf)
+        # The mapped PEST grid may alias a high-order boundary perturbation.
+        # Resolve all DESC harmonics at build time and on every subsequent trial.
+        grid = LinearGrid(
+            rho=1.0, theta=2 * eq.M + 1, zeta=2 * eq.N + 1, NFP=eq.NFP, sym=False
+        )
+        boundary_transforms = (Transform(grid, eq.R_basis), Transform(grid, eq.Z_basis))
+        r, z, nfp, joint = _desc_boundary(boundary_transforms, eq.params_dict, NFP_surf)
+        check_nested(
+            Surface.from_grid(r, z, nfp),
+            Surface.from_wall(wall),
+            joint,
+            "DESC plasma boundary",
+        )
         w_nt = int(n_theta if wall_n_theta is None else wall_n_theta)
         w_nz = int(n_zeta if wall_n_zeta is None else wall_n_zeta)
         wall_scaffold = _build_wall_scaffold(
@@ -501,6 +487,7 @@ def phi_scaffold(
         source_transform=source_transform,
         eval_transform=eval_transform,
         wall=wall_scaffold,
+        boundary_transforms=boundary_transforms,
     )
 
 
@@ -661,6 +648,7 @@ def phi_matrix(eq, params, scaffold, bnd_rtz, family=0):
             wall_chunk_size=ws.chunk_size,
             family=family,
             wall=ws.wall,
+            desc_boundary=_desc_boundary(s.boundary_transforms, params, nfp_surf),
         )
     else:
         _, P = phi_matrix_pest(

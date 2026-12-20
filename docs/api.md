@@ -59,7 +59,7 @@ static_argnames="equilibrium_map")`.
 `growth_rate_and_grad(params, equilibrium_map, diffmat, ...)`: value and
 gradient from one eigensolve.
 
-`from_desc(eq_or_path, basis, family=0, density=False, coarse=None, stellsym=None, free_boundary=None, phi_n_theta=None, phi_n_zeta=None, phi_st=None, phi_sz=None, phi_q=None, phi_chunk_size=None, n_mode_axisym=1, wall=None, wall_n_theta=None, wall_n_zeta=None, wall_n_theta_src=None, wall_n_zeta_src=None, wall_st=None, wall_sz=None, wall_q=None)`
+`from_desc(eq_or_path, basis, family=0, density=False, coarse=None, stellsym=None, free_boundary=None, phi_n_theta=None, phi_n_zeta=None, phi_st=None, phi_sz=None, phi_q=None, phi_chunk_size=None, n_mode_axisym=1)`
 returns `(EquilibriumData, DiffMat)` on the nodes of `basis`, the `DiffMat` of
 toroidal mode family `family`, then the JD coarse level on the nodes of
 `coarse=basis.coarse(...)`. With `density=True` the normalized `ni` is stored as
@@ -67,6 +67,10 @@ toroidal mode family `family`, then the JD coarse level on the nodes of
 free-boundary basis it also stores the vacuum response of `family`, or of
 `n_mode_axisym` on a tokamak, as `phi_matrix`, and the `phi_*` options set its
 accuracy ([DESC coupling](desc.md#one-equilibrium-from_desc)). Needs DESC.
+The keyword-only `wall` option places a finite conducting wall around the
+plasma. The [wall quadrature options](free_boundary.md#options-for-the-vacuum-response)
+control its evaluation and source grids and polar quadrature.
+
 `desc_from_eqdsk(path, psi_n_edge=0.99, L=24, M=24, profile_L=24, solve=True, solve_options=None)`
 returns a fixed-boundary DESC `Equilibrium` from an EFIT g-file, solved at the
 g-file's pressure and ι = 1/q (a port of D. Panici's

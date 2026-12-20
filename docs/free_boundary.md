@@ -159,6 +159,19 @@ boundary, and share a period divisor with `NFP`. For `AgniStability`, the wall
 geometry is held fixed while derivatives propagate through the coupled
 two-surface vacuum response with respect to the plasma equilibrium parameters.
 
+### When a trial intersects the wall
+
+AGNI checks the native DESC boundary and the periodic interpolant used by the
+vacuum solver. The wall must have simple cross-sections and positive clearance.
+The geometry checks subdivide angular intervals and reject unresolved contact.
+Use enough angular modes and source nodes to resolve the shape.
+
+An eager call raises `ValueError` for an invalid trial. A compiled call checks
+the current geometry on the host and returns a matrix of NaNs on failure.
+`AgniStability` returns NaN if either level fails and keeps its last valid
+warm start. Discard such a trial. On valid trials the derivative follows the
+vacuum response while the discrete containment check stays outside the gradient.
+
 ## Limitations
 
 - The vacuum response comes from DESC. Without DESC a free-boundary solve

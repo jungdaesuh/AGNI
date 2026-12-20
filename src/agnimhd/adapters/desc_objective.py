@@ -372,25 +372,39 @@ class AgniStability(_Objective):
         if self._coarse_basis is not None:
             eq_c = self._equilibrium_data(params, c, coarse=True)
             coarse = (eq_c, c["coarse_diffmat"], c["coarse_transfer"])
-        warm, guess, sigma = self._warm, None, None
-        if warm is not None:
-            guess, last = warm.read()
-            if self._sigma_factor is not None:  # the first call: the fixed sigma
-                kept = guess[1] & (last > 0)
-                adapted = jnp.maximum(self._sigma_factor * last, self._sigma_floor)
-                sigma = jnp.where(kept, adapted, self._solver.sigma)
-        gamma2 = growth_rate(
-            params,
-            c["diffmat"],
-            self._assembly,
-            self._solver,
-            v_guess=guess,
-            coarse=coarse,
-            equilibrium_map=lambda p: self._equilibrium_data(p, c),
-            on_vector=None if warm is None else warm.write,
-            sigma=sigma,
-        )
-        return jnp.atleast_1d(gamma2)
+        fine = self._equilibrium_data(params, c)
+
+        def solve():
+            # The map has already run on these params. Its live tracers carry
+            # derivatives through both the geometry and the vacuum response.
+            warm, guess, sigma = self._warm, None, None
+            if warm is not None:
+                guess, last = warm.read()
+                if self._sigma_factor is not None:  # the first call: the fixed sigma
+                    kept = guess[1] & (last > 0)
+                    adapted = jnp.maximum(self._sigma_factor * last, self._sigma_floor)
+                    sigma = jnp.where(kept, adapted, self._solver.sigma)
+            gamma2 = growth_rate(
+                params,
+                c["diffmat"],
+                self._assembly,
+                self._solver,
+                v_guess=guess,
+                coarse=coarse,
+                equilibrium_map=lambda _: fine,
+                on_vector=None if warm is None else warm.write,
+                sigma=sigma,
+            )
+            return jnp.atleast_1d(gamma2)
+
+        if self._phi_opts["wall"] is None:
+            return solve()
+        # A traced containment failure returns an invalid vacuum matrix.
+        # Neither level may seed a solve or replace a valid warm start.
+        valid = jnp.isfinite(fine.phi_matrix).all()
+        if coarse is not None:
+            valid &= jnp.isfinite(coarse[0].phi_matrix).all()
+        return jax.lax.cond(valid, solve, lambda: jnp.full((1,), jnp.nan))
 
     def _equilibrium_data(self, params, c, coarse=False):
         """``params -> EquilibriumData`` through DESC's compute functions, on

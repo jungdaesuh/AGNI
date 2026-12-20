@@ -30,9 +30,8 @@ from desc.batching import batch_map
 from desc.utils import errorif, rpz2xyz, rpz2xyz_vec
 from interpax_fft import rfft_interp2d
 from jax.scipy.linalg import solve_triangular
-from scipy.optimize import minimize, minimize_scalar
 
-from ...wall import _local_minima_candidates, _winding_and_min_distance
+from ..._enclosure import Surface, check_nested
 from ._utils import apply
 from .singularities import (
     _G,
@@ -639,26 +638,6 @@ def _cross_surface_matrix(
     )
 
 
-def _eval_trig_2d(field_2d, th, phi, nfp):
-    """Exact 2-D real trigonometric interpolation of an ``(n_theta, n_zeta)``
-    NFP-periodic surface array at arbitrary 1-D arrays ``(th, phi)``."""
-    nt, nz = field_2d.shape
-    th_a = np.asarray(th, dtype=np.float64).ravel()
-    phi_a = np.asarray(phi, dtype=np.float64).ravel()
-    spec = np.fft.fft2(field_2d) / (nt * nz)
-    km = np.fft.fftfreq(nt, d=1.0 / nt)
-    kn = np.fft.fftfreq(nz, d=1.0 / nz) * int(nfp)
-    # Symmetrize Nyquist modes (cos-only) to keep real interpolant smooth.
-    et = np.exp(1j * np.outer(th_a, km))  # (M, nt)
-    ez = np.exp(1j * np.outer(phi_a, kn))  # (M, nz)
-    if nt % 2 == 0:
-        et[:, nt // 2] = np.cos(0.5 * nt * th_a)
-    if nz % 2 == 0:
-        ez[:, nz // 2] = np.cos(0.5 * nz * int(nfp) * phi_a)
-    # sum_{m, n} spec[m, n] * et[i, m] * ez[i, n]
-    return np.real(np.einsum("im,mn,in->i", et, spec, ez))
-
-
 def _check_wall_encloses_plasma(
     eval_data_p,
     source_data,
@@ -667,280 +646,72 @@ def _check_wall_encloses_plasma(
     wall_eval_data,
     source_grid_w,
     wall=None,
+    desc_boundary=None,
 ):
-    """Eagerly verify the plasma boundary lies strictly inside the conducting wall,
-    including continuous off-grid clearance refinement.
+    """Check the actual trial, including the continuous source interpolant.
 
-    No-op when any geometry input converted to NumPy is JAX-traced (e.g.
-    ``jax.jit`` / ``jax.grad``); callers via :func:`phi_scaffold` also validate
-    the base equilibrium eagerly.
+    Eager calls raise on bad geometry. Under JAX transformations return a
+    runtime predicate instead. Only the discrete decision is detached from
+    differentiation, never the geometry used in the boundary integral.
     """
-    named_geom = (
-        ("plasma eval R", eval_data_p["R"]),
-        ("plasma eval phi", eval_data_p["phi"]),
-        ("plasma eval Z", eval_data_p["Z"]),
-        ("plasma source R", source_data["R"]),
-        ("plasma source phi", source_data["phi"]),
-        ("plasma source Z", source_data["Z"]),
-        ("wall source R", wall_source_data["R"]),
-        ("wall source phi", wall_source_data["phi"]),
-        ("wall source Z", wall_source_data["Z"]),
-        ("wall eval R", wall_eval_data["R"]),
-        ("wall eval phi", wall_eval_data["phi"]),
-        ("wall eval Z", wall_eval_data["Z"]),
+
+    def coordinates(data):
+        return tuple(data[key] for key in ("R", "phi", "Z"))
+
+    coords = (
+        coordinates(source_data),
+        coordinates(eval_data_p),
+        coordinates(wall_source_data),
+        coordinates(wall_eval_data),
+        desc_boundary,
     )
-    if any(isinstance(a, jax.core.Tracer) for _, a in named_geom):
-        return
-    for name, arr in named_geom:
-        errorif(
-            not np.all(np.isfinite(np.asarray(arr, dtype=np.float64))),
-            ValueError,
-            f"{name} coordinates must all be finite.",
+
+    def surface(xyz, grid):
+        r, _, z = xyz
+        return Surface.from_grid(
+            grid.meshgrid_reshape(r, "rtz")[0],
+            grid.meshgrid_reshape(z, "rtz")[0],
+            grid.NFP,
         )
 
-    nfp_p = int(source_grid_p.NFP)
-    Rp_2d = np.asarray(
-        source_grid_p.meshgrid_reshape(np.asarray(source_data["R"]), "rtz")[0],
-        dtype=np.float64,
-    )
-    Zp_2d = np.asarray(
-        source_grid_p.meshgrid_reshape(np.asarray(source_data["Z"]), "rtz")[0],
-        dtype=np.float64,
-    )
-
-    def _eval_plasma_rz(th, phi):
-        return _eval_trig_2d(Rp_2d, th, phi, nfp_p), _eval_trig_2d(
-            Zp_2d, th, phi, nfp_p
+    def validate(values):
+        src, ev, wsrc, wev, boundary = values
+        for xyz in (src, ev, wsrc, wev):
+            if not all(np.isfinite(x).all() for x in xyz):
+                raise ValueError("Plasma and wall coordinates must all be finite.")
+        shell = (
+            surface(wsrc, source_grid_w) if wall is None else Surface.from_wall(wall)
         )
-
-    if wall is not None:
-        wall.check_encloses(
-            source_data["R"],
-            source_data["phi"],
-            source_data["Z"],
-            label="plasma source boundary",
+        for (r, phi, z), label in ((src, "source"), (ev, "eval")):
+            shell.check_points(np.column_stack((r, z)), phi, f"plasma {label} boundary")
+        check_nested(
+            surface(src, source_grid_p), shell, source_grid_p.NFP, "plasma boundary"
         )
-        wall.check_encloses(
-            eval_data_p["R"],
-            eval_data_p["phi"],
-            eval_data_p["Z"],
-            label="plasma eval boundary",
-        )
-        wall.check_encloses_surface(
-            _eval_plasma_rz,
-            source_grid_p.num_theta,
-            source_grid_p.num_zeta,
-            nfp_p,
-            label="plasma boundary",
-        )
-        return
-
-    # Fallback for direct low-level callers without a FourierWall instance:
-    # check sampled containment AND continuous off-grid clearance via 2-D
-    # periodic trigonometric interpolation of both surfaces.
-    Rw_2d = np.asarray(
-        source_grid_w.meshgrid_reshape(np.asarray(wall_source_data["R"]), "rtz")[0],
-        dtype=np.float64,
-    )
-    Zw_2d = np.asarray(
-        source_grid_w.meshgrid_reshape(np.asarray(wall_source_data["Z"]), "rtz")[0],
-        dtype=np.float64,
-    )
-    errorif(
-        not (np.all(np.isfinite(Rw_2d)) and np.all(np.isfinite(Zw_2d))),
-        ValueError,
-        "Conducting wall coordinates must all be finite.",
-    )
-    nfp_w = int(source_grid_w.NFP)
-
-    def _eval_wall_rz(u, phi):
-        return _eval_trig_2d(Rw_2d, u, phi, nfp_w), _eval_trig_2d(Zw_2d, u, phi, nfp_w)
-
-    R_p = np.concatenate(
-        [
-            np.asarray(source_data["R"], dtype=np.float64).ravel(),
-            np.asarray(eval_data_p["R"], dtype=np.float64).ravel(),
-        ]
-    )
-    phi_p = np.concatenate(
-        [
-            np.asarray(source_data["phi"], dtype=np.float64).ravel(),
-            np.asarray(eval_data_p["phi"], dtype=np.float64).ravel(),
-        ]
-    )
-    Z_p = np.concatenate(
-        [
-            np.asarray(source_data["Z"], dtype=np.float64).ravel(),
-            np.asarray(eval_data_p["Z"], dtype=np.float64).ravel(),
-        ]
-    )
-    errorif(
-        not (
-            np.all(np.isfinite(R_p))
-            and np.all(np.isfinite(phi_p))
-            and np.all(np.isfinite(Z_p))
-        ),
-        ValueError,
-        "Plasma boundary coordinates must all be finite.",
-    )
-
-    n_tw = max(128, 2 * Rw_2d.shape[0])
-    th_w = np.linspace(0.0, 2.0 * np.pi, n_tw, endpoint=False)
-
-    # Wall poloidal orientation sign at slice 0 for sagitta-free smooth signed distance.
-    Rw0, Zw0 = _eval_wall_rz(th_w, np.zeros_like(th_w))
-    area0 = 0.5 * float(np.sum(Rw0 * np.roll(Zw0, -1) - np.roll(Rw0, -1) * Zw0))
-    out_sign = -1.0 if area0 > 0.0 else 1.0
-    du_fd = 1e-6
-
-    def _signed_clear_pt(rp_f, zp_f, phi_v, Rw_s=None, Zw_s=None):
-        if Rw_s is None or Zw_s is None:
-            Rw_s, Zw_s = _eval_wall_rz(th_w, np.full_like(th_w, phi_v))
-        u0 = float(th_w[int(np.argmin((Rw_s - rp_f) ** 2 + (Zw_s - zp_f) ** 2))])
-        du = 2.0 * np.pi / n_tw
-        res = minimize_scalar(
-            lambda u: float(
-                (lambda rv: (rv[0][0] - rp_f) ** 2 + (rv[1][0] - zp_f) ** 2)(
-                    _eval_wall_rz([u], [phi_v])
-                )
-            ),
-            bounds=(u0 - du, u0 + du),
-            method="bounded",
-            options={"xatol": 1e-11},
-        )
-        u_s = float(res.x)
-        rw_s, zw_s = _eval_wall_rz([u_s], [phi_v])
-        rw_p, zw_p = _eval_wall_rz([u_s + du_fd], [phi_v])
-        rw_m, zw_m = _eval_wall_rz([u_s - du_fd], [phi_v])
-        rt_w = (float(rw_p[0]) - float(rw_m[0])) / (2.0 * du_fd)
-        zt_w = (float(zw_p[0]) - float(zw_m[0])) / (2.0 * du_fd)
-        nt_n = max(float(np.hypot(rt_w, zt_w)), 1e-30)
-        n_r = out_sign * (-zt_w) / nt_n
-        n_z = out_sign * rt_w / nt_n
-        return -((rp_f - float(rw_s[0])) * n_r + (zp_f - float(zw_s[0])) * n_z)
-
-    n_bad = 0
-    d_min = float("inf")
-    if Rw_2d.shape[1] == 1:
-        Rw_s, Zw_s = Rw0, Zw0
-        poly = np.column_stack([Rw_s, Zw_s])
-        tol = 1e-12 * max(float(np.max(np.ptp(poly, axis=0))), 1.0)
-        max_edge = float(
-            np.max(np.linalg.norm(np.roll(poly, -1, axis=0) - poly, axis=-1))
-        )
-        winding, min_dist = _winding_and_min_distance(np.column_stack([R_p, Z_p]), poly)
-        outside = ~(np.abs(np.abs(winding) - 1.0) <= 0.1) | ~(min_dist > tol)
-        for idx in np.flatnonzero(min_dist <= 2.0 * max_edge):
-            sc = _signed_clear_pt(float(R_p[idx]), float(Z_p[idx]), 0.0, Rw_s, Zw_s)
-            is_inside = bool(np.isfinite(sc) and sc > tol)
-            outside[idx] = not is_inside
-            min_dist[idx] = sc if is_inside else (abs(sc) if np.isfinite(sc) else 0.0)
-        n_bad = int(np.sum(outside))
-        d_min = float(np.min(min_dist))
-    else:
-        phi_mod = np.mod(phi_p, 2.0 * np.pi / nfp_w)
-        _, first_idx, inv = np.unique(
-            np.round(phi_mod, 12), return_index=True, return_inverse=True
-        )
-        for g_idx, rep in enumerate(first_idx):
-            mask = inv == g_idx
-            phi_val = float(phi_p[rep])
-            Rw_s, Zw_s = _eval_wall_rz(th_w, np.full_like(th_w, phi_val))
-            poly = np.column_stack([Rw_s, Zw_s])
-            tol = 1e-12 * max(float(np.max(np.ptp(poly, axis=0))), 1.0)
-            max_edge = float(
-                np.max(np.linalg.norm(np.roll(poly, -1, axis=0) - poly, axis=-1))
+        if boundary is not None:
+            r, z, nfp, joint_nfp = boundary
+            check_nested(
+                Surface.from_grid(r, z, int(nfp)),
+                shell,
+                int(joint_nfp),
+                "DESC plasma boundary",
             )
-            R_m, Z_m = R_p[mask], Z_p[mask]
-            winding, min_dist = _winding_and_min_distance(
-                np.column_stack([R_m, Z_m]), poly
-            )
-            outside = ~(np.abs(np.abs(winding) - 1.0) <= 0.1) | ~(min_dist > tol)
-            for idx in np.flatnonzero(min_dist <= 2.0 * max_edge):
-                sc = _signed_clear_pt(
-                    float(R_m[idx]), float(Z_m[idx]), phi_val, Rw_s, Zw_s
-                )
-                is_inside = bool(np.isfinite(sc) and sc > tol)
-                outside[idx] = not is_inside
-                min_dist[idx] = (
-                    sc if is_inside else (abs(sc) if np.isfinite(sc) else 0.0)
-                )
-            n_bad += int(np.sum(outside))
-            d_min = min(d_min, float(np.min(min_dist)))
 
-    errorif(
-        n_bad > 0,
-        ValueError,
-        f"Conducting wall does not strictly enclose plasma boundary: {n_bad} of "
-        f"{R_p.size} points lie on or outside the wall "
-        f"(min wall distance = {d_min:.6g}).",
-    )
+    if not any(isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(coords)):
+        validate(jax.tree.map(np.asarray, coords))
+        return True
 
-    # Continuous off-grid clearance refinement on the periodic interpolants.
-    n_tc = max(32, Rp_2d.shape[0])
-    n_pc = (
-        1
-        if (Rw_2d.shape[1] == 1 and Rp_2d.shape[1] == 1)
-        else max(32, 2 * max(Rw_2d.shape[1], Rp_2d.shape[1]))
-    )
-    th_c = np.linspace(0.0, 2.0 * np.pi, n_tc, endpoint=False)
-    ph_c = np.linspace(0.0, 2.0 * np.pi / nfp_p, n_pc, endpoint=False)
-    Tc, Pc = np.meshgrid(th_c, ph_c, indexing="ij")
-    Rc, Zc = _eval_plasma_rz(Tc.ravel(), Pc.ravel())
-    Rc_2d, Zc_2d = Rc.reshape(n_tc, n_pc), Zc.reshape(n_tc, n_pc)
+    def valid(values):
+        try:
+            validate(jax.tree.map(np.asarray, values))
+        except ValueError:
+            return np.bool_(False)
+        return np.bool_(True)
 
-    def _signed_clear(th_v, phi_v):
-        rp_v, zp_v = _eval_plasma_rz([th_v], [phi_v])
-        return _signed_clear_pt(float(rp_v[0]), float(zp_v[0]), phi_v)
-
-    approx_d = np.empty((n_tc, n_pc), dtype=np.float64)
-    for j in range(n_pc):
-        Rw_s, Zw_s = _eval_wall_rz(th_w, np.full_like(th_w, ph_c[j]))
-        d2 = (Rc_2d[:, j : j + 1] - Rw_s[None, :]) ** 2 + (
-            Zc_2d[:, j : j + 1] - Zw_s[None, :]
-        ) ** 2
-        approx_d[:, j] = np.sqrt(np.min(d2, axis=-1))
-    scale = float(np.max(np.ptp(Rc_2d)) + np.max(np.ptp(Zc_2d)))
-    tol = 1e-12 * max(scale, 1.0)
-    dp = (2.0 * np.pi / nfp_p) / n_pc
-    min_clear = float("inf")
-    worst = (0.0, 0.0)
-    for k_flat in _local_minima_candidates(approx_d):
-        i0, j0 = np.unravel_index(int(k_flat), approx_d.shape)
-        shifts = (0.0,) if n_pc == 1 else (0.0, 0.5 * dp, -0.5 * dp)
-        for sp in shifts:
-            if n_pc == 1:
-                r = minimize_scalar(
-                    lambda t: _signed_clear(t, 0.0),
-                    bounds=(
-                        th_c[i0] - 2.0 * np.pi / n_tc,
-                        th_c[i0] + 2.0 * np.pi / n_tc,
-                    ),
-                    method="bounded",
-                    options={"xatol": 1e-10},
-                )
-                val, pt = float(r.fun), (float(r.x), 0.0)
-            else:
-                r = minimize(
-                    lambda x: _signed_clear(x[0], x[1]),
-                    [th_c[i0], ph_c[j0] + sp],
-                    method="Nelder-Mead",
-                    options={"xatol": 1e-8, "fatol": 1e-10, "maxiter": 100},
-                )
-                val, pt = float(r.fun), (float(r.x[0]), float(r.x[1]))
-            if val < min_clear:
-                min_clear, worst = val, pt
-            if min_clear <= tol:
-                break
-        if min_clear <= tol:
-            break
-
-    errorif(
-        not np.isfinite(min_clear) or min_clear <= tol,
-        ValueError,
-        f"Conducting wall does not strictly enclose plasma boundary: continuous "
-        f"clearance reached {min_clear:.6g} at "
-        f"(theta={worst[0]:.6g}, phi={worst[1]:.6g}).",
+    return jax.pure_callback(
+        valid,
+        jax.ShapeDtypeStruct((), bool),
+        jax.lax.stop_gradient(coords),
+        vmap_method="sequential",
     )
 
 
@@ -970,6 +741,7 @@ def phi_matrix_pest_walled(
     _D_quad=False,
     family=0,
     wall=None,
+    desc_boundary=None,
 ):
     """``(A_mn, phi_matrix)`` with ``-Phi_p = phi_matrix @ B_n`` inside a wall.
 
@@ -1021,7 +793,7 @@ def phi_matrix_pest_walled(
     )
 
     eval_data_p = potential_data_pest(source_data, source_grid_p, eval_grid_p)
-    _check_wall_encloses_plasma(
+    enclosed = _check_wall_encloses_plasma(
         eval_data_p,
         source_data,
         source_grid_p,
@@ -1029,118 +801,137 @@ def phi_matrix_pest_walled(
         wall_eval_data,
         source_grid_w,
         wall=wall,
+        desc_boundary=desc_boundary,
     )
 
-    Phi_src_p = source_transform.matrices["direct1"][0][0][0]
-    Phi_eval_p = eval_transform.matrices["direct1"][0][0][0]
-    pinv_eval_p = eval_transform.matrices["pinv"]
-    Phi_src_w = wall_source_transform.matrices["direct1"][0][0][0]
-    Phi_eval_w = wall_eval_transform.matrices["direct1"][0][0][0]
+    def solve():
+        Phi_src_p = source_transform.matrices["direct1"][0][0][0]
+        Phi_eval_p = eval_transform.matrices["direct1"][0][0][0]
+        pinv_eval_p = eval_transform.matrices["pinv"]
+        Phi_src_w = wall_source_transform.matrices["direct1"][0][0][0]
+        Phi_eval_w = wall_eval_transform.matrices["direct1"][0][0][0]
 
-    if family:
-        phase_p = jnp.exp(1j * family * jnp.asarray(eval_grid_p.nodes[:, 2]))
-        Phi_eval_p = phase_p[:, None] * Phi_eval_p
-        pinv_eval_p = pinv_eval_p * jnp.conj(phase_p)[None, :]
-        phase_w = jnp.exp(1j * family * jnp.asarray(eval_grid_w.nodes[:, 2]))
-        Phi_eval_w = phase_w[:, None] * Phi_eval_w
+        if family:
+            phase_p = jnp.exp(1j * family * jnp.asarray(eval_grid_p.nodes[:, 2]))
+            Phi_eval_p = phase_p[:, None] * Phi_eval_p
+            pinv_eval_p = pinv_eval_p * jnp.conj(phase_p)[None, :]
+            phase_w = jnp.exp(1j * family * jnp.asarray(eval_grid_w.nodes[:, 2]))
+            Phi_eval_w = phase_w[:, None] * Phi_eval_w
 
-    # (1, 1): D_pp - 1/2 on the plasma boundary (singular)
-    eval_p_d, src_p_d = _prune_data(
-        eval_data_p, eval_grid_p, source_data, source_grid_p, _kernel_dipole_plus_half
-    )
-    eval_p_d["Phi(x)"] = Phi_eval_p
-    src_p_d["Phi"] = Phi_src_p
-    D_pp = (
-        _D_plus_half(
-            eval_p_d,
-            src_p_d,
-            interpolator,
-            basis_p,
-            chunk_size,
+        # (1, 1): D_pp - 1/2 on the plasma boundary (singular)
+        eval_p_d, src_p_d = _prune_data(
+            eval_data_p,
+            eval_grid_p,
+            source_data,
+            source_grid_p,
+            _kernel_dipole_plus_half,
+        )
+        eval_p_d["Phi(x)"] = Phi_eval_p
+        src_p_d["Phi"] = Phi_src_p
+        D_pp = (
+            _D_plus_half(
+                eval_p_d,
+                src_p_d,
+                interpolator,
+                basis_p,
+                chunk_size,
+                prune_data=False,
+                _D_quad=_D_quad,
+                family=family,
+            )
+            - Phi_eval_p
+        )
+
+        # (2, 2): -(D_ww + 1/2) on the conducting wall (singular)
+        eval_w_d, src_w_d = _prune_data(
+            wall_eval_data,
+            eval_grid_w,
+            wall_source_data,
+            source_grid_w,
+            _kernel_dipole_plus_half,
+        )
+        eval_w_d["Phi(x)"] = Phi_eval_w
+        src_w_d["Phi"] = Phi_src_w
+        neg_D_ww_plus_half = -_D_plus_half(
+            eval_w_d,
+            src_w_d,
+            wall_interpolator,
+            basis_w,
+            wall_chunk_size,
             prune_data=False,
             _D_quad=_D_quad,
             family=family,
         )
-        - Phi_eval_p
-    )
 
-    # (2, 2): -(D_ww + 1/2) on the conducting wall (singular)
-    eval_w_d, src_w_d = _prune_data(
-        wall_eval_data,
-        eval_grid_w,
-        wall_source_data,
-        source_grid_w,
-        _kernel_dipole_plus_half,
-    )
-    eval_w_d["Phi(x)"] = Phi_eval_w
-    src_w_d["Phi"] = Phi_src_w
-    neg_D_ww_plus_half = -_D_plus_half(
-        eval_w_d,
-        src_w_d,
-        wall_interpolator,
-        basis_w,
-        wall_chunk_size,
-        prune_data=False,
-        _D_quad=_D_quad,
-        family=family,
-    )
-
-    # Off-diagonal smooth cross-surface double layers: -D_pw (-1) and D_wp (0).
-    D_pw = _cross_surface_matrix(
-        eval_data_p,
-        wall_source_data,
-        source_grid_w,
-        Phi_src_w,
-        kind="dipole",
-        family=family,
-        dipole_target=-1.0,
-    )
-    D_wp = _cross_surface_matrix(
-        wall_eval_data,
-        source_data,
-        source_grid_p,
-        Phi_src_p,
-        kind="dipole",
-        family=family,
-        dipole_target=0.0,
-    )
-
-    # RHS single layers: S_pp (singular) and S_wp (smooth)
-    src_p_mono = dict(source_data)
-    src_p_mono["B0*n"] = Phi_src_p
-    S_pp = _compute_single_layer_matrix(
-        eval_data_p,
-        src_p_mono,
-        interpolator,
-        chunk_size,
-        ndim=basis_p.num_modes,
-        family=family,
-    )
-    S_wp = _cross_surface_matrix(
-        wall_eval_data,
-        source_data,
-        source_grid_p,
-        Phi_src_p,
-        kind="monopole",
-        family=family,
-    )
-
-    M = jnp.block([[D_pp, -D_pw], [D_wp, neg_D_ww_plus_half]])
-    if family == 0:
-        m0_idx = _constant_mode_index(basis_w)
-        col_w0 = basis_p.num_modes + m0_idx
-        slack_col = jnp.concatenate(
-            [
-                jnp.zeros(eval_grid_p.num_nodes, dtype=M.dtype),
-                jnp.ones(eval_grid_w.num_nodes, dtype=M.dtype),
-            ]
+        # Off-diagonal smooth cross-surface double layers: -D_pw (-1) and D_wp (0).
+        D_pw = _cross_surface_matrix(
+            eval_data_p,
+            wall_source_data,
+            source_grid_w,
+            Phi_src_w,
+            kind="dipole",
+            family=family,
+            dipole_target=-1.0,
         )
-        M = M.at[:, col_w0].set(slack_col)
-    RHS = jnp.concatenate([S_pp, S_wp], axis=0)
-    if M.shape[0] == M.shape[1]:
-        sol = jnp.linalg.solve(M, RHS)
-    else:
-        sol = _lstsq_qr(M, RHS)
+        D_wp = _cross_surface_matrix(
+            wall_eval_data,
+            source_data,
+            source_grid_p,
+            Phi_src_p,
+            kind="dipole",
+            family=family,
+            dipole_target=0.0,
+        )
 
-    A_mn = sol[: basis_p.num_modes, :] @ pinv_eval_p
-    return A_mn, Phi_eval_p @ A_mn
+        # RHS single layers: S_pp (singular) and S_wp (smooth)
+        src_p_mono = dict(source_data)
+        src_p_mono["B0*n"] = Phi_src_p
+        S_pp = _compute_single_layer_matrix(
+            eval_data_p,
+            src_p_mono,
+            interpolator,
+            chunk_size,
+            ndim=basis_p.num_modes,
+            family=family,
+        )
+        S_wp = _cross_surface_matrix(
+            wall_eval_data,
+            source_data,
+            source_grid_p,
+            Phi_src_p,
+            kind="monopole",
+            family=family,
+        )
+
+        M = jnp.block([[D_pp, -D_pw], [D_wp, neg_D_ww_plus_half]])
+        if family == 0:
+            m0_idx = _constant_mode_index(basis_w)
+            col_w0 = basis_p.num_modes + m0_idx
+            slack_col = jnp.concatenate(
+                [
+                    jnp.zeros(eval_grid_p.num_nodes, dtype=M.dtype),
+                    jnp.ones(eval_grid_w.num_nodes, dtype=M.dtype),
+                ]
+            )
+            M = M.at[:, col_w0].set(slack_col)
+        RHS = jnp.concatenate([S_pp, S_wp], axis=0)
+        if M.shape[0] == M.shape[1]:
+            sol = jnp.linalg.solve(M, RHS)
+        else:
+            sol = _lstsq_qr(M, RHS)
+
+        A_mn = sol[: basis_p.num_modes, :] @ pinv_eval_p
+        return A_mn, Phi_eval_p @ A_mn
+
+    if enclosed is True:
+        return solve()
+
+    def invalid():
+        dtype = jnp.complex128 if family else jnp.float64
+        n = eval_grid_p.num_nodes
+        return (
+            jnp.full((basis_p.num_modes, n), jnp.nan, dtype),
+            jnp.full((n, n), jnp.nan, dtype),
+        )
+
+    return jax.lax.cond(enclosed, solve, invalid)

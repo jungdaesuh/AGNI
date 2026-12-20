@@ -183,12 +183,12 @@ jobs:
         run: pip install "desc-opt==0.17.3" -e ".[test]"
       - name: Test
         run: >
-          pytest tests/test_adapters.py tests/test_conducting_wall.py
-          tests/test_vacuum_energy.py tests/test_vacuum_integrals.py
-          -v -m "not validation"
+          pytest tests/test_adapters.py tests/test_vacuum_energy.py
+          tests/test_vacuum_integrals.py -v -m "not validation"
           --cov=agnimhd --cov-report=
           --splits 4 --group ${{ matrix.group }}
           --splitting-algorithm least_duration
+          tests/test_conducting_wall.py
       - name: Save the raw coverage
         uses: actions/upload-artifact@v4
         with:

@@ -7,6 +7,7 @@ guard DESC with ``pytest.importorskip``.
 
 from pathlib import Path
 
+import jax
 import numpy as np
 import pytest
 
@@ -75,11 +76,88 @@ def test_fourier_wall_shaped_axisymmetric_and_3d():
         wall_3d.check_nfp(3)
 
 
+def test_fourier_wall_checks_modes_before_coercion():
+    """Neither fractional nor boolean indices may change the wall harmonics."""
+    for bad in (0.5, -0.5, True, np.bool_(False), np.nan, np.inf, 1j, "1"):
+        with pytest.raises(ValueError, match="integer"):
+            FourierWall((0, 1, bad), (0, 0, 0), (3, 0.5, 0.02), (0, -0.5, -0.02))
+        with pytest.raises(ValueError, match="integer"):
+            FourierWall((0, 1, 1), (0, 0, bad), (3, 0.5, 0.02), (0, -0.5, -0.02))
+
+    wall = FourierWall((0.0, np.int64(-1)), (0, 0.0), (3, 0.5), (0, 0.5))
+    assert wall.m == (0, -1) and wall.n == (0, 0)
+    wall.check_nfp(4)
+
+
+@pytest.mark.parametrize("ripple", [0.0, 0.1])
+def test_fourier_wall_paired_crossings(ripple):
+    """A pair of crossings can have zero net effect on the turning number.
+
+    With t = theta - shift and R = 3 + cos(t), opposite angles coincide at
+    each interior root of (cos(t) - c)^2 - delta + ripple*(1 - cos(phi - p)).
+    For ripple = 0.1 the offending phi lies between regular grid slices.
+    """
+    c, p = 0.05, np.pi / 32
+
+    def wall(shift, delta):
+        m = np.array([0, 1, 2, 3])
+        n = np.zeros_like(m)
+        z = np.array([0, 0.25 + c**2 - delta + ripple, -c, 0.25])
+        if ripple:
+            m = np.append(m, [1, 1])
+            n = np.append(n, [1, -1])
+            z = np.append(z, [-ripple / 2, -ripple / 2])
+        phase = m * shift - n * p
+        r = np.zeros_like(z)
+        r[:2] = (3.0, 1.0)
+        return FourierWall(
+            m=m,
+            n=n,
+            R_cos=r * np.cos(phase),
+            R_sin=r * np.sin(phase),
+            Z_sin=z * np.cos(phase),
+            Z_cos=-z * np.sin(phase),
+        )
+
+    for shift, delta in ((0.0, 0.0004), (0.037, 1e-9), (1.5, 0.0)):
+        with pytest.raises(ValueError, match="self-intersects"):
+            wall(shift, delta)
+
+    t = np.arccos(c)
+    valid = wall(0.037, -1e-9)
+    g = valid.geometry(np.array([t, -t]) + 0.037, np.array([p, p]))
+    np.testing.assert_allclose(
+        g["Z"], [1e-9 * np.sin(t), -1e-9 * np.sin(t)], atol=1e-15
+    )
+
+
 def test_fourier_wall_validation_errors():
     """Invalid wall geometries (R <= 0, degenerate, self-intersecting,
     double-wound, incompatible NFP) and non-enclosing points are rejected."""
     with pytest.raises(ValueError, match="R <= 0"):
         FourierWall(m=(0, 1), n=(0, 0), R_cos=(0.1, 0.2), Z_sin=(0.0, 0.2))
+    # Two nearby minima compete within one sample interval. The samples at
+    # 10 and 11 times pi/32 are positive, but the radius at 10.15 is negative.
+    m = np.arange(5)
+    rc = np.array(
+        [
+            1.2194036476648433,
+            -2.0551820415413005,
+            1.2776090395349935,
+            -0.5094930980263301,
+            0.125,
+        ]
+    )
+    theta = np.array([10.0, 10.15, 11.0]) * np.pi / 32
+    r = np.cos(np.outer(theta, m)) @ rc
+    assert r[0] > 0 > r[1] and r[2] > 0
+    with pytest.raises(ValueError, match="R <= 0"):
+        FourierWall(m, (0,) * 5, rc, (0, 1, 0, 0, 0))
+    rc[0] += 2e-7
+    shifted = FourierWall(m, (0,) * 5, rc, (0, 1, 0, 0, 0))
+    np.testing.assert_allclose(
+        shifted.geometry(theta, np.zeros(3))["R"], r + 2e-7, atol=1e-15
+    )
     with pytest.raises(ValueError, match="degenerate|zero enclosed volume"):
         FourierWall(m=(0, 1), n=(0, 0), R_cos=(1.0, 0.2), Z_sin=(0.0, 0.0))
     # Figure-8 self-intersecting cross-section (zero area)
@@ -210,6 +288,31 @@ def test_fourier_wall_validation_errors():
         w_bean_3d.check_encloses([r_cres3], [0.0], [z_cres3])
 
 
+def test_wall_clearance_is_independent_of_angular_origin():
+    """The farthest point on the plasma is halfway between sample angles."""
+    gamma = np.pi / 64
+
+    def plasma(t, phi):
+        return 20 + np.cos(t), -np.sin(t)
+
+    for phase in (0.025, 0.0, 1.7, -0.023):
+        for gap in (-5e-5, 0.0, 5e-5):
+            b = 1.1 + gap
+            wall = FourierWall(
+                m=(0, 1),
+                n=(0, 0),
+                R_cos=(20 - 0.1 * np.cos(gamma), b * np.cos(phase)),
+                R_sin=(0, -b * np.sin(phase)),
+                Z_sin=(0, -b * np.cos(phase)),
+                Z_cos=(0.1 * np.sin(gamma), -b * np.sin(phase)),
+            )
+            if gap > 0:
+                wall.check_encloses_surface(plasma, 64, 1, 1)
+            else:
+                with pytest.raises(ValueError, match="does not strictly enclose"):
+                    wall.check_encloses_surface(plasma, 64, 1, 1)
+
+
 # ---------------------------------------------------------------------------
 # Analytical & limiting-case 2-surface vacuum BIE tests (DESC required)
 # ---------------------------------------------------------------------------
@@ -312,7 +415,6 @@ def test_cross_surface_smooth_across_voronoi_node_boundary():
     Voronoi boundaries, preserves D[1] = dipole_target to roundoff, and its JAX
     autodiff derivative matches centered finite differences across the boundary."""
     LinearGrid = pytest.importorskip("desc.grid").LinearGrid
-    import jax
     import jax.numpy as jnp
 
     from agnimhd.adapters._vacuum.laplace import _cross_surface_matrix
@@ -683,7 +785,6 @@ def test_invalid_wall_plasma_containment_rejected():
 
     # Tracing ONLY Z (keeping R concrete) must succeed under jax.jit and jax.grad
     # for both wall=FourierWall and wall=None.
-    import jax
 
     w_z = FourierWall.circular_torus(R0=10.0, a_wall=1.6)
     sc_z = phi_scaffold(
@@ -733,7 +834,10 @@ def test_invalid_wall_plasma_containment_rejected():
             )
             return jnp.sum(P_z**2)
 
-        val_z = float(jax.jit(_only_z)(0.0))
+        compiled = jax.jit(_only_z)
+        val_z = float(compiled(0.0))
+        assert np.isnan(float(compiled(0.7)))
+        assert float(compiled(0.0)) == pytest.approx(val_z)
         grad_z = float(jax.grad(_only_z)(0.0))
         assert np.isfinite(val_z) and np.isfinite(grad_z)
 
@@ -1066,7 +1170,6 @@ def test_walled_3d_far_wall_limit_and_positivity_and_grad(family):
        plasma ``params``;
     4. ``from_desc(..., wall=..., coarse=...)`` propagates the wall cleanly."""
     pytest.importorskip("desc")
-    import jax
 
     from agnimhd import from_desc, load
     from agnimhd.adapters.desc_vacuum import phi_matrix, phi_scaffold
@@ -1212,6 +1315,13 @@ def test_walled_3d_far_wall_limit_and_positivity_and_grad(family):
         obj.build(verbose=0)
         g2_obj = float(obj.compute(eq.params_dict)[0])
         assert g2_obj == pytest.approx(float(g2_rearr), rel=1e-4, abs=1e-7)
+        compiled = jax.jit(obj.compute)
+        params = eq.params_dict
+        k = np.flatnonzero(np.all(eq.R_basis.modes == [0, 0, 0], axis=1))[0]
+        bad = dict(params, R_lmn=params["R_lmn"].at[k].add(2 * r_max))
+        assert float(compiled(params)[0]) == pytest.approx(g2_obj, abs=1e-7)
+        assert np.isnan(float(compiled(bad)[0]))
+        assert float(compiled(params)[0]) == pytest.approx(g2_obj, abs=1e-7)
         # Passing wall with free_boundary=False is rejected loudly
         with pytest.raises(ValueError, match="free_boundary=True"):
             from_desc(eq, basis, free_boundary=False, wall=w_close)
